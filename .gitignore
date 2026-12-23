@@ -8,3 +8,5 @@ dist/
 reports/
 .equaliser-cache/
 traces/
+rust/*/target/
+target/

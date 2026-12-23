@@ -1,0 +1,21 @@
+[package]
+name = "equaliser"
+version = "0.1.0"
+edition = "2021"
+description = "Equaliser — a fast software-engineering agent"
+license = "Apache-2.0"
+
+[[bin]]
+name = "equaliser"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

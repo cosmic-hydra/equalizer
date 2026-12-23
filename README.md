@@ -1,165 +1,149 @@
 # Equaliser
 
-**Parasource's frontier evaluation harness.** Equaliser runs published research
-methods as reproducible, statistically reported evaluations. Each task is a
-paper: its prompt, its grader, its metric, and an explicit statement of what the
-implementation leaves out.
+**A software-engineering agent.** You run it inside a repository, describe what
+you want, and it reads the code, edits it, runs the tests, and loops until the
+work is done or it runs out of steps.
 
-It depends on nothing outside the Python standard library and needs no network
-access to run.
+Single static binary. No runtime to install.
 
 ```
-$ equaliser list
+$ equaliser -p "the area test is failing, fix it"
 
-task                items   paper
-cot-reasoning       8       Chain-of-Thought Prompting Elicits Reasoning in Large Language Models
-self-consistency    6       Self-Consistency Improves Chain of Thought Reasoning in Language Models
-pass-at-k           4       Evaluating Large Language Models Trained on Code
-lost-in-the-middle  30      Lost in the Middle: How Language Models Use Long Contexts
-self-refine         6       Self-Refine: Iterative Refinement with Self-Feedback
-react-tool-use      6       ReAct: Synergizing Reasoning and Acting in Language Models
+done: area() multiplies now; test passes
 
-6 tasks
+[mock · 4 step(s), 0 blocked, session .equaliser/session-1797997046.jsonl]
 ```
 
-## Install
-
-No dependencies beyond Python 3.9+. No network needed to run.
+## Build and install
 
 ```sh
-git clone https://github.com/cosmic-hydra/equaliser
-cd equaliser
-uv tool install --editable .      # or: pipx install --editable .
-equaliser --version               # -> equaliser 0.1.0
+cd rust/equaliser
+cargo build --release
+cp target/release/equaliser ~/.local/bin/        # anywhere on PATH
+equaliser --version
 ```
 
-`uv tool install` puts `equaliser` on your `PATH` in an isolated environment, so
-it works from any directory. `pip install --user -e .` does the same if you
-prefer pip. Without installing, `PYTHONPATH=src python3 -m equaliser.cli` is
-equivalent.
+Rust 1.75+. The binary is ~1.9 MB and starts in single-digit milliseconds,
+because a coding agent is invoked dozens of times an hour and startup is the
+part you feel.
+
+## Use
 
 ```sh
-equaliser list
-equaliser run --model fixture --out reports
-equaliser verify reports/<stamp>-fixture.json
+equaliser                             # interactive session in this repo
+equaliser -p "fix the failing test"   # one task, then exit
+echo "add a --json flag" | equaliser  # task from stdin
 ```
 
-`verify` replays a report and fails if any score moves. For a report from a
-**real model** it replays from the response cache, so it costs nothing and needs
-no network — if any response is missing the replay fails rather than passing on
-partial data.
-
-To measure a real model, point it at any OpenAI-compatible endpoint:
-
-Any OpenAI-compatible endpoint works; three are preset.
+Point it at a model:
 
 ```sh
-# Mistral La Plateforme
-export MISTRAL_API_KEY=...
-equaliser run --provider mistral --model mistral-large-latest --out reports
-
-# OpenRouter (this is where DeepSeek v4.1 Flash is served)
-export OPENROUTER_API_KEY=...
-equaliser run --provider openrouter --model deepseek/deepseek-v4.1-flash-1214 \
-  --limit 3 --workers 8 --trace reports/trace.jsonl --out reports
+export EQUALISER_API_KEY=...        # or --api-key-file ~/.equaliser.key
+equaliser -m deepseek/deepseek-v4.1-flash-1214 \
+          --endpoint https://openrouter.ai/api/v1/chat/completions \
+          -p "make the tests pass" --allow-bash
 ```
 
-Anything else, name it explicitly. `--api-key-file` keeps the credential out of
-your shell history:
+Modes decide what it may touch:
+
+| mode | edits | shell |
+|---|---|---|
+| `plan` | no | no |
+| `auto` (default) | yes | only with `--allow-bash` |
+| `yolo` | yes | yes |
+
+## The action space
+
+The agent does not write shell for everything. It emits one tool call per turn,
+as a fenced JSON block:
+
+```json
+{"thought": "read the implementation", "tool": "view", "args": {"path": "geo.py"}}
+```
+
+| tool | does | refuses |
+|---|---|---|
+| `view` | numbered lines, windowed | paths outside the workspace |
+| `list` | directory listing | same |
+| `create` | new file | overwriting an existing file |
+| `str_replace` | exact, unique replacement | 0 matches, or more than 1 |
+| `insert` | insert lines at a line number | — |
+| `bash` | shell with a timeout | deny-list, credential paths |
+| `search` | grep the tree | — |
+| `finish` | stop and report | — |
+
+That narrowness is the design. `str_replace` requiring a unique match is the
+difference between an agent that patches the right line and one that silently
+patches the wrong one and then reports success.
+
+## Guardrails, and what they are not
+
+- Paths are lexically normalised and must resolve inside the workspace.
+- `rm -rf` is judged by its **target**, not a prefix: `rm -rf /tmp/build` is
+  fine, `rm -rf /`, `/etc`, `/usr`, `~` are refused.
+- Key material and credential directories are refused in any mode.
+- Shell commands run under a wall-clock timeout and the output is capped.
+
+**This is a seatbelt, not a sandbox.** A determined command can still do damage,
+and the deny-list is a list of known-bad patterns, not a proof. If you need a
+real boundary, run the agent inside a container or a VM.
+
+## Context and memory
+
+- `EQUALISER.md` or `AGENTS.md` is discovered by walking up from the working
+  directory and prepended to the system prompt.
+- Failed attempts become explicit lessons in the system prompt (the Reflexion
+  idea), so the agent stops retrying the same refusal instead of looping.
+- The transcript drops oldest observation pairs past a character budget rather
+  than truncating the task itself.
+- Every turn is appended to `.equaliser/session-*.jsonl` as it happens, so a
+  crash still leaves a readable record.
+
+## Environment lesson worth keeping
+
+On macOS system Python, compiled bytecode is cached **centrally** at
+`~/Library/Caches/com.apple.python`, not in `./__pycache__`. An edit that keeps
+the same byte length inside the same second can therefore still execute the old
+code — the test keeps failing after a correct fix. The agent is told this, and
+the workaround is:
 
 ```sh
-equaliser run --model my-model \
-  --endpoint https://api.example.com/v1/chat/completions \
-  --api-key-file ~/.equaliser.key \
-  --workers 16 \
-  --contamination /path/to/reference-corpus.txt \
-  --out reports
+PYTHONPYCACHEPREFIX=$(mktemp -d) python3 -m pytest -q
 ```
 
-Compare two models, item for item:
+## Testing
 
 ```sh
-equaliser compare reports/baseline.json reports/challenger.json \
-  --label-a baseline --label-b challenger --out reports/compare.json
+cd rust/equaliser && cargo test --release     # 14 tests
 ```
 
-Inspect or drop the response cache:
-
-```sh
-equaliser cache info
-equaliser cache clear
-```
-
-## What is actually enforced
-
-Most of these are cheap to skip, which is why published tables skip them.
-
-| property | how it is enforced |
-|---|---|
-| an interval on every score | seeded percentile bootstrap, plus `n` and the **minimum detectable effect** |
-| paired comparisons | paired bootstrap on the per-item delta, and exact McNemar |
-| no manufactured wins | **Holm-Bonferroni** across tasks when comparing two models |
-| determinism | every grader is a pure function; no LLM judge in any default path |
-| concurrency that cannot lie | index-placed `parallel_map`; `--workers 1` and `--workers 32` produce identical scores |
-| resumable, idempotent runs | content-addressed response cache keyed on model+prompt+n+temp+stop+seed |
-| provider failures | bounded retries with seeded exponential backoff; a `ModelError` is retried, a bug is not |
-| error analysis | `--trace` writes one JSONL line per generation: prompt, samples, latency, cache hit |
-| calibration | ECE, MCE and Brier with a reliability table — wired to self-consistency's vote margin |
-| contamination | n-gram overlap against a corpus you supply, with short items reported *undecidable*, not clean |
-| provenance | manifest with commit, platform, seed, config hash, execution and cache statistics |
-| replay | `equaliser verify` re-runs a report and fails if any score moves |
-| extensibility | a new benchmark is a JSON spec plus JSONL — no core change, no arbitrary grader |
-
-## Read this before quoting a number
-
-The default `fixture` adapter **replays recorded outputs**. It does not answer
-questions. A fixture score proves the harness, the graders and the statistics
-execute end to end. It says nothing about any model, and every report it
-produces carries that warning in the artifact itself.
-
-What the harness gives you regardless of adapter:
-
-- a seeded bootstrap 95% interval on every headline score, and `n` next to it
-- paired exact McNemar tests wherever a paper compares two conditions on the
-  same items, because unpaired comparisons overstate significance
-- the paper's own citation in the report, not just in the source
-- a manifest with commit, Python, platform, seed, config hash and the exact
-  command, so a run can be reproduced or refuted
-- no LLM judge anywhere in the default path
-
-Each task module states what it does not implement. That is deliberate: the
-deviations are the part a reader needs in order to judge the number.
+The tools are tested directly: path escape, deny-list, credential markers,
+unique-match editing, clobber refusal, plan-mode refusal, shell gating, exit
+codes. The agent loop is tested end to end by replaying a scripted trajectory
+through a real repository — `--mock <script.json>` — which is how a failing test
+becomes a passing one without a credential.
 
 ## Layout
 
 ```
-src/equaliser/
-  stats.py        pass@k, Wilson, bootstrap, paired inference, Holm, power
-  metrics.py      deterministic graders; no model in the loop
-  calibration.py  ECE, MCE, Brier, reliability tables
-  contamination.py n-gram overlap against a reference corpus
-  cache.py        content-addressed response cache
-  execution.py    retries, tracing, bounded parallel map
-  compare.py      paired multi-model comparison with multiplicity control
-  data.py         spec-driven benchmarks (JSON spec + JSONL)
-  models.py       fixture and OpenAI-compatible adapters
-  tasks/          one module per paper
-  runner.py       orchestration and the reproducibility manifest
-  report.py       markdown and JSON rendering
-  cli.py          list / run / verify / compare / cache
-tests/            146 tests; pass@k checked against exact combinatorics
-docs/equaliser/   methodology and per-paper implementation notes
-examples/         a committed fixture report, replayable with `equaliser verify`
+rust/equaliser/       the agent (this is the product)
+  src/agent.rs        the loop: one model call, one tool call, one observation
+  src/tools.rs        the action space and the guards
+  src/model.rs        OpenAI-compatible client + scripted mock
+  src/prompt.rs       system prompt, project context, lessons
+  src/session.rs      append-only transcript
+  src/main.rs         CLI, modes, REPL
 ```
 
-## Methodology and papers
+Earlier in this repository's history there is a Python **evaluation** harness
+(`src/equaliser/`, `tests/`). It measures models; it is not this agent and is
+not used by it. It remains for reference.
 
-- [`docs/equaliser/methodology.md`](docs/equaliser/methodology.md) — what makes
-  a number reportable here.
-- [`docs/equaliser/papers.md`](docs/equaliser/papers.md) — every paper, what is
-  implemented, what is deliberately missing.
+## Not implemented yet
 
-## Licence
+- MCP servers and subagents
+- Multi-file patch planning beyond one edit per turn
+- A sandbox (see above)
+- Token accounting and cost reporting
 
-Apache-2.0. See [`LICENSE`](LICENSE).
-
+Apache-2.0.
