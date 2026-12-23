@@ -10,3 +10,4 @@ reports/
 traces/
 rust/*/target/
 target/
+.equalizer/

@@ -1,9 +1,10 @@
 [package]
 name = "equalizer"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Equalizer — a fast software-engineering agent"
-license = "Apache-2.0"
+rust-version = "1.85"
+description = "Equalizer — Parasource's SWE harness, built on the Perplexity CLI"
+license = "MIT"
 
 [[bin]]
 name = "equalizer"
@@ -12,10 +13,13 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "2", features = ["json"] }
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+panic = "abort"
+
+[dev-dependencies]
+serde_json = "1"
