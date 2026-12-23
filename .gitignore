@@ -6,3 +6,5 @@ build/
 dist/
 .venv/
 reports/
+.equaliser-cache/
+traces/

@@ -27,3 +27,11 @@ verify:
 clean:
 	rm -rf reports __pycache__ .pytest_cache src/*.egg-info
 	find . -name '__pycache__' -type d -prune -exec rm -rf {} +
+
+.PHONY: compare trace
+
+compare:
+	@ls -t reports/*.json | sed -n '1p;2p' | xargs -n2 $(PYTHON) -m equaliser.cli compare
+
+trace:
+	$(PYTHON) -m equaliser.cli run --model fixture --out reports --trace reports/trace.jsonl

@@ -15,8 +15,10 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import __version__
+from .cache import ResponseCache
+from .execution import InstrumentedModel, Tracer
 from .models import FixtureModel
-from .stats import summarise
+from .stats import minimum_detectable_effect, summarise
 from .types import TaskResult, stable_hash
 
 
@@ -94,9 +96,27 @@ def run_tasks(
     limit: Optional[int] = None,
     seed: int = 0,
     command: str = "",
+    workers: int = 1,
+    cache: Optional[ResponseCache] = None,
+    tracer: Optional[Tracer] = None,
+    retries: int = 2,
 ) -> Run:
     started = _dt.datetime.now(_dt.timezone.utc)
-    results = [task.evaluate(model, limit=limit, seed=seed) for task in tasks]
+    instrumented = model if isinstance(model, InstrumentedModel) else InstrumentedModel(
+        model,
+        cache=None if getattr(model, "is_fixture", False) else cache,
+        tracer=tracer,
+        retries=retries,
+        seed=seed,
+    )
+    results = [
+        task.evaluate(instrumented, limit=limit, seed=seed, workers=workers) for task in tasks
+    ]
+    for result in results:
+        # The smallest difference this item count could resolve at 80% power.
+        # Printed next to the score so nobody ranks models on a gap the design
+        # could not have detected.
+        result.extra["minimum_detectable_effect"] = minimum_detectable_effect(max(1, result.n))
     finished = _dt.datetime.now(_dt.timezone.utc)
     config = {
         "tasks": [t.name for t in tasks],
@@ -104,11 +124,16 @@ def run_tasks(
         "is_fixture": bool(getattr(model, "is_fixture", False)),
         "limit": limit,
         "seed": seed,
+        "workers": workers,
         "equaliser_version": __version__,
     }
+    # workers is recorded but deliberately excluded from the hash: it changes how
+    # fast a run finishes, never what it computes, and hashing it would make two
+    # identical runs look like different experiments.
+    hashed = {k: v for k, v in config.items() if k != "workers"}
     manifest = dict(
         config,
-        config_hash=stable_hash(config),
+        config_hash=stable_hash(hashed),
         git_sha=_git_sha(),
         python=sys.version.split()[0],
         platform=platform.platform(),
@@ -116,5 +141,7 @@ def run_tasks(
         finished_at=finished.isoformat(),
         duration_seconds=(finished - started).total_seconds(),
         command=command,
+        model_stats=instrumented.stats.as_dict(),
+        cache_stats=instrumented.cache.stats.as_dict() if instrumented.cache is not None else None,
     )
     return Run(results=list(results), manifest=manifest)

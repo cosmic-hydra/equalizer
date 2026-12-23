@@ -15,7 +15,13 @@ import os
 import sys
 from typing import List, Optional, Sequence
 
+import json as _json
+
 from . import __version__
+from .cache import ResponseCache, clear_cache
+from .compare import ComparisonError, compare_reports, render_comparison
+from .contamination import contamination_scan
+from .execution import Tracer
 from .models import FixtureModel, ModelError, OpenAICompatibleModel
 from .registry import all_tasks, resolve
 from .report import write_report
@@ -47,6 +53,10 @@ def cmd_run(args) -> int:
     model = _build_model(args)
     if model is None:
         model = build_fixture_model(tasks)
+    cache = None
+    if not args.no_cache and not getattr(model, "is_fixture", False):
+        cache = ResponseCache(args.cache_dir)
+    tracer = Tracer(args.trace) if args.trace else None
     command = "equaliser run --model %s" % args.model
     if args.tasks:
         command += " --tasks %s" % ",".join(args.tasks)
@@ -55,10 +65,27 @@ def cmd_run(args) -> int:
     if args.seed:
         command += " --seed %d" % args.seed
     try:
-        run = run_tasks(tasks, model, limit=args.limit, seed=args.seed, command=command)
+        run = run_tasks(
+            tasks,
+            model,
+            limit=args.limit,
+            seed=args.seed,
+            command=command,
+            workers=args.workers,
+            cache=cache,
+            tracer=tracer,
+            retries=args.retries,
+        )
     except ModelError as exc:
         print("equaliser: model error: %s" % exc, file=sys.stderr)
         return 2
+    if args.contamination:
+        corpus = open(args.contamination, "r", encoding="utf-8", errors="replace").read()
+        items = []
+        for task in tasks:
+            for example in task.examples():
+                items.append((task.name + ":" + example.id, task.prompt(example) + " " + example.input))
+        run.manifest["contamination"] = contamination_scan(items, corpus, n=args.contamination_ngram)
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + str(run.manifest["model"]).replace("/", "_")
     paths = write_report(run, args.out, stamp)
     if run.fixture:
@@ -76,6 +103,46 @@ def cmd_run(args) -> int:
             )
         )
     print("\nmarkdown: %s\njson:     %s" % (paths["markdown"], paths["json"]))
+    return 0
+
+
+def cmd_compare(args) -> int:
+    with open(args.report_a, "r", encoding="utf-8") as fh:
+        report_a = _json.load(fh)
+    with open(args.report_b, "r", encoding="utf-8") as fh:
+        report_b = _json.load(fh)
+    try:
+        result = compare_reports(
+            report_a,
+            report_b,
+            label_a=args.label_a,
+            label_b=args.label_b,
+            iterations=args.iterations,
+            seed=args.seed,
+        )
+    except ComparisonError as exc:
+        print("equaliser: %s" % exc, file=sys.stderr)
+        return 2
+    print(render_comparison(result))
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            _json.dump(result, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        print("\njson: %s" % args.out)
+    return 0
+
+
+def cmd_cache(args) -> int:
+    if args.action == "clear":
+        removed = clear_cache(args.cache_dir)
+        print("removed %d cache entries from %s" % (removed, args.cache_dir))
+    else:
+        entries = 0
+        import os as _os
+
+        for _dirpath, _dirnames, filenames in _os.walk(args.cache_dir):
+            entries += sum(1 for name in filenames if name.endswith(".json"))
+        print("%d cache entries in %s" % (entries, args.cache_dir))
     return 0
 
 
@@ -118,11 +185,33 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--limit", type=int, default=None, help="cap items per task (smoke runs)")
     rp.add_argument("--seed", type=int, default=0, help="seed for bootstrap resampling")
     rp.add_argument("--out", default="reports", help="report directory")
+    rp.add_argument("--workers", "-j", type=int, default=8, help="concurrent generations (default 8)")
+    rp.add_argument("--retries", type=int, default=2, help="retries per generation on ModelError")
+    rp.add_argument("--cache-dir", default=".equaliser-cache", help="response cache directory")
+    rp.add_argument("--no-cache", action="store_true", help="disable the response cache")
+    rp.add_argument("--trace", default=None, help="write a per-generation JSONL trace here")
+    rp.add_argument("--contamination", default=None, help="reference corpus to scan for n-gram overlap")
+    rp.add_argument("--contamination-ngram", type=int, default=13, help="n-gram size for the scan")
     rp.set_defaults(func=cmd_run)
 
     vp = sub.add_parser("verify", help="replay a fixture report and confirm it reproduces")
     vp.add_argument("report", help="path to the JSON report")
     vp.set_defaults(func=cmd_verify)
+
+    cp = sub.add_parser("compare", help="compare two reports with paired inference and Holm correction")
+    cp.add_argument("report_a", help="baseline report JSON")
+    cp.add_argument("report_b", help="challenger report JSON")
+    cp.add_argument("--label-a", default=None)
+    cp.add_argument("--label-b", default=None)
+    cp.add_argument("--iterations", type=int, default=10_000)
+    cp.add_argument("--seed", type=int, default=0)
+    cp.add_argument("--out", default=None, help="write the comparison JSON here")
+    cp.set_defaults(func=cmd_compare)
+
+    cp2 = sub.add_parser("cache", help="inspect or clear the response cache")
+    cp2.add_argument("action", choices=["info", "clear"])
+    cp2.add_argument("--cache-dir", default=".equaliser-cache")
+    cp2.set_defaults(func=cmd_cache)
     return p
 
 

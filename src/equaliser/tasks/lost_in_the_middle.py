@@ -23,6 +23,7 @@ from __future__ import annotations
 from typing import Dict, List, Sequence
 
 from ..metrics import numeric_match, position_buckets
+from ..execution import parallel_map
 from ..stats import summarise
 from ..types import Citation, Example, Score, TaskResult
 from .base import Task
@@ -111,8 +112,8 @@ class LostInTheMiddleTask(Task):
             detail={"position": example.meta["position"], "question": example.meta["question"], "prediction": samples[0]},
         )
 
-    def evaluate(self, model, limit=None, seed: int = 0) -> TaskResult:
-        result = super().evaluate(model, limit=limit, seed=seed)
+    def evaluate(self, model, limit=None, seed: int = 0, workers: int = 1) -> TaskResult:
+        result = super().evaluate(model, limit=limit, seed=seed, workers=workers)
         by_position: Dict[int, List[float]] = {p: [] for p in range(N_POSITIONS)}
         for s in result.scores:
             by_position[s.detail["position"]].append(s.value)

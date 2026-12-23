@@ -26,6 +26,7 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
+from ..execution import parallel_map
 from ..metrics import contains_match, exact_match
 from ..stats import summarise
 from ..types import Citation, Example, Score, TaskResult
@@ -171,29 +172,31 @@ class ReactTask(Task):
             },
         )
 
-    def evaluate(self, model, limit=None, seed: int = 0) -> TaskResult:
+
+    def evaluate(self, model, limit=None, seed: int = 0, workers: int = 1) -> TaskResult:
         items = self.examples()
         if limit is not None:
             items = items[:limit]
-        scores: List[Score] = []
-        for ex in items:
+
+        def run_item(example: Example) -> Score:
+            """One full trajectory. Sequential by nature: each step sees the last."""
             transcript: List[str] = []
             observation = None
             used_tool = False
             terminated = False
             for step in range(MAX_STEPS):
-                prompt = self._loop_prompt(ex, transcript)
+                prompt = self._loop_prompt(example, transcript)
                 if observation is not None:
                     prompt += "\nObservation: %s\n" % observation
-                request = self.request_for(ex, condition="step%d" % step)
-                request = type(request)(
+                base = self.request_for(example, condition="step%d" % step, seed=seed or None)
+                request = type(base)(
                     prompt=prompt,
                     n=1,
                     temperature=self.temperature,
-                    meta=request.meta,
+                    seed=base.seed,
+                    meta=base.meta,
                 )
-                samples = model.generate(request)
-                text = samples[0]
+                text = model.generate(request)[0]
                 transcript.append(text)
                 parsed = parse_step(text)
                 if parsed.terminates:
@@ -204,8 +207,9 @@ class ReactTask(Task):
                     observation = CORPUS[parsed.action_input]
                     continue
                 break
-            valid = used_tool and terminated
-            scores.append(self.grade_trajectory(ex, transcript, valid))
+            return self.grade_trajectory(example, transcript, used_tool and terminated)
+
+        scores: List[Score] = parallel_map(run_item, items, workers=workers)
         values = [s.value for s in scores]
         valid_flags = [1.0 if s.detail["trajectory_valid"] else 0.0 for s in scores]
         answer_flags = [1.0 if s.detail["answer_correct"] else 0.0 for s in scores]

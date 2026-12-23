@@ -77,6 +77,36 @@ def _detail(result: Any) -> List[str]:
     if "per_problem" in extra:
         rows = [["`%s`" % p["example_id"], str(p["n"]), str(p["c"])] for p in extra["per_problem"]]
         lines += _table(["problem", "n samples", "c correct"], rows) + [""]
+    cal = extra.get("calibration")
+    if cal:
+        lines += _table(
+            ["calibration", "value"],
+            [
+                ["ECE", _fmt(cal.get("ece"), 4)],
+                ["MCE", _fmt(cal.get("mce"), 4)],
+                ["Brier", _fmt(cal.get("brier"), 4)],
+                ["verdict", str(cal.get("verdict"))],
+            ],
+        )
+        lines.append("")
+        rows = [
+            [
+                "%s–%s" % (_fmt(r["bin_low"], 1), _fmt(r["bin_high"], 1)),
+                str(r["n"]),
+                _fmt(r["confidence"], 3),
+                _fmt(r["accuracy"], 3),
+                _fmt(r["gap"], 3),
+            ]
+            for r in cal.get("reliability", [])
+        ]
+        lines += _table(["confidence bin", "n", "mean confidence", "accuracy", "gap"], rows) + [""]
+    mde = extra.get("minimum_detectable_effect")
+    if mde is not None:
+        lines.append(
+            "Minimum detectable effect at n=%d, 80%% power, alpha=0.05: **%s**"
+            % (result.n, _fmt(mde))
+        )
+        lines.append("")
     mc = extra.get("mcnemar")
     if mc:
         lines.append(
@@ -115,12 +145,17 @@ def render_markdown(run) -> str:
                 str(r.n),
                 _fmt(r.score),
                 "%s–%s" % (_fmt(iv.get("ci_low")), _fmt(iv.get("ci_high"))),
+                _fmt(r.extra.get("minimum_detectable_effect")),
                 _paper_short(r.extra.get("citation", "")),
             ]
         )
-    lines += _table(["task", "n", "score", "95% CI", "paper"], rows)
+    lines += _table(["task", "n", "score", "95% CI", "MDE", "paper"], rows)
     lines.append("")
     lines.append("Intervals are seeded percentile bootstrap (10,000 resamples) over per-item scores.")
+    lines.append(
+        "MDE is the smallest difference this item count could detect at 80% power; "
+        "a gap below it is not a finding."
+    )
     lines.append("")
     lines.append("## Task detail")
     lines.append("")
@@ -132,10 +167,52 @@ def render_markdown(run) -> str:
         lines += _detail(r)
     lines.append("## Manifest")
     lines.append("")
-    keys = ["equaliser_version", "python", "platform", "seed", "limit", "started_at", "duration_seconds", "command"]
+    keys = [
+        "equaliser_version",
+        "python",
+        "platform",
+        "seed",
+        "limit",
+        "workers",
+        "started_at",
+        "duration_seconds",
+        "command",
+    ]
     rows = [[k, "`%s`" % m.get(k)] for k in keys if m.get(k) not in (None, "")]
     lines += _table(["field", "value"], rows)
     lines.append("")
+    stats = m.get("model_stats") or {}
+    if stats:
+        lines.append("## Execution")
+        lines.append("")
+        rows = [[k, "`%s`" % v] for k, v in stats.items()]
+        cache_stats = m.get("cache_stats")
+        if cache_stats:
+            rows += [["cache " + k, "`%s`" % v] for k, v in cache_stats.items()]
+        lines += _table(["field", "value"], rows)
+        lines.append("")
+    contam = m.get("contamination")
+    if contam:
+        lines.append("## Contamination probe")
+        lines.append("")
+        lines += _table(
+            ["field", "value"],
+            [
+                ["n-gram size", str(contam.get("n"))],
+                ["items scanned", str(contam.get("items"))],
+                ["flagged", str(contam.get("flagged"))],
+                ["contamination rate", _fmt(contam.get("contamination_rate"))],
+                ["undecidable (item shorter than n)", str(contam.get("undecidable"))],
+            ],
+        )
+        lines.append("")
+        lines.append("Caveat: %s" % contam.get("caveat"))
+        lines.append("")
+        flagged = [r for r in contam.get("rows", []) if r.get("status") == "flagged"]
+        if flagged:
+            rows = [["`%s`" % r["example_id"], _fmt(r["overlap"])] for r in flagged[:20]]
+            lines += _table(["flagged item", "overlap"], rows)
+            lines.append("")
     lines.append("## Reproduce")
     lines.append("")
     lines.append("```sh")

@@ -49,12 +49,16 @@ class Request:
     ``meta`` is harness-side routing information. A real model adapter ignores
     it; the fixture adapter uses it to look up recorded outputs. It is never
     spliced into ``prompt``.
+
+    ``seed`` is part of the cache key when set, so a sampling run can be
+    replayed exactly. Adapters that cannot honour a seed ignore it.
     """
 
     prompt: str
     n: int = 1
     temperature: float = 0.0
     stop: Sequence[str] = ()
+    seed: Optional[int] = None
     meta: Mapping[str, Any] = field(default_factory=dict)
 
 

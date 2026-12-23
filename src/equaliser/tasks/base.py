@@ -12,6 +12,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Sequence
 
+from ..execution import parallel_map
 from ..models import FixtureModel, ModelError
 from ..stats import summarise
 from ..types import Citation, Example, Request, Score, TaskResult
@@ -40,12 +41,19 @@ class Task(ABC):
     def grade(self, example: Example, samples: Sequence[str]) -> Score:
         """Grade the samples for one example against ``example.target``."""
 
-    def request_for(self, example: Example, condition: str = "", n: Optional[int] = None) -> Request:
+    def request_for(
+        self,
+        example: Example,
+        condition: str = "",
+        n: Optional[int] = None,
+        seed: Optional[int] = None,
+    ) -> Request:
         """Build the request for one example under one prompt condition."""
         return Request(
             prompt=self.prompt(example),
             n=n if n is not None else self.requires_samples,
             temperature=self.temperature,
+            seed=seed,
             meta={
                 "task": self.name,
                 "condition": condition,
@@ -53,29 +61,36 @@ class Task(ABC):
             },
         )
 
-    def evaluate(self, model, limit: Optional[int] = None, seed: int = 0) -> TaskResult:
+    def score_one(self, model, example: Example, condition: str = "", seed: int = 0) -> Score:
+        """Generate for one example and grade it. The unit of parallel work."""
+        request = self.request_for(example, condition=condition, seed=seed or None)
+        samples = model.generate(request)
+        if not samples:
+            raise ModelError("model returned no samples for %r" % (example.id,))
+        return self.grade(example, samples)
+
+    def evaluate(
+        self,
+        model,
+        limit: Optional[int] = None,
+        seed: int = 0,
+        workers: int = 1,
+    ) -> TaskResult:
         """Run every example, then aggregate.
 
         Raises ``ModelError`` rather than skipping an example: a silently
         dropped item changes the denominator, which changes the score.
+        Concurrency is bounded by ``workers`` and results are index-placed, so
+        parallelism cannot pair a prediction with the wrong target.
         """
         items = self.examples()
         if limit is not None:
             items = items[:limit]
         if not items:
             raise ValueError("task %r has no examples" % self.name)
-        scores: List[Score] = []
-        for ex in items:
-            request = Request(
-                prompt=self.prompt(ex),
-                n=self.requires_samples,
-                temperature=self.temperature,
-                meta={"task": self.name, "example_id": ex.id},
-            )
-            samples = model.generate(request)
-            if not samples:
-                raise ModelError("model returned no samples for %r" % (ex.id,))
-            scores.append(self.grade(ex, samples))
+        scores: List[Score] = parallel_map(
+            lambda ex: self.score_one(model, ex, seed=seed), items, workers=workers
+        )
         values = [s.value for s in scores]
         result = TaskResult(
             task=self.name,

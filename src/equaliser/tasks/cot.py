@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Sequence, Tuple
 
+from ..execution import parallel_map
 from ..metrics import numeric_match
 from ..stats import mcnemar_exact, summarise
 from ..types import Citation, Example, Score, TaskResult
@@ -98,24 +99,28 @@ class ChainOfThoughtTask(Task):
             detail={"prediction": samples[0], "target": example.target},
         )
 
-    def evaluate(self, model, limit=None, seed: int = 0) -> TaskResult:
+
+    def evaluate(self, model, limit=None, seed: int = 0, workers: int = 1) -> TaskResult:
         items = self.examples()
         if limit is not None:
             items = items[:limit]
+
+        def score_condition(example: Example, mode: str) -> Score:
+            base = self.request_for(example, condition=mode, seed=seed or None)
+            request = type(base)(
+                prompt=self.prompt(example, mode=mode),
+                n=1,
+                temperature=self.temperature,
+                seed=base.seed,
+                meta=base.meta,
+            )
+            return self.grade(example, model.generate(request))
+
         per_condition: Dict[str, List[Score]] = {}
         for mode in ("standard", "cot"):
-            scores: List[Score] = []
-            for ex in items:
-                request = self.request_for(ex, condition=mode)
-                request = type(request)(
-                    prompt=self.prompt(ex, mode=mode),
-                    n=1,
-                    temperature=self.temperature,
-                    meta=request.meta,
-                )
-                samples = model.generate(request)
-                scores.append(self.grade(ex, samples))
-            per_condition[mode] = scores
+            per_condition[mode] = parallel_map(
+                lambda ex: score_condition(ex, mode), items, workers=workers
+            )
 
         cot_scores = per_condition["cot"]
         values = [s.value for s in cot_scores]
@@ -141,7 +146,11 @@ class ChainOfThoughtTask(Task):
                     "cot": dict(summarise(values, seed=seed), metric="accuracy"),
                 },
                 "delta_cot_minus_standard": (sum(values) - sum(std_values)) / len(values),
-                "mcnemar": {"standard_right_cot_wrong": c, "standard_wrong_cot_right": b, "p_value": mcnemar_exact(b, c)},
+                "mcnemar": {
+                    "standard_right_cot_wrong": c,
+                    "standard_wrong_cot_right": b,
+                    "p_value": mcnemar_exact(b, c),
+                },
                 "exemplars_per_condition": 1,
                 "paper_exemplars": 8,
                 "note": "Exemplars reduced from 8 to 1; the fixture is 8 GSM8K-style items, not the full test split.",

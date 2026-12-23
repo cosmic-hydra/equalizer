@@ -24,6 +24,7 @@ from __future__ import annotations
 from typing import Dict, List, Sequence, Tuple
 
 from ..metrics import numeric_match
+from ..execution import parallel_map
 from ..stats import pass_at_k
 from ..types import Citation, Example, Score, TaskResult
 from .base import Task
@@ -77,8 +78,8 @@ class PassAtKTask(Task):
             detail={"n": len(flags), "c": sum(1 for f in flags if f), "target": example.target},
         )
 
-    def evaluate(self, model, limit=None, seed: int = 0) -> TaskResult:
-        result = super().evaluate(model, limit=limit, seed=seed)
+    def evaluate(self, model, limit=None, seed: int = 0, workers: int = 1) -> TaskResult:
+        result = super().evaluate(model, limit=limit, seed=seed, workers=workers)
         per_problem = [
             {"example_id": s.example_id, "n": s.detail["n"], "c": s.detail["c"]} for s in result.scores
         ]

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Sequence
 
+from ..execution import parallel_map
 from ..metrics import exact_match
 from ..stats import summarise
 from ..types import Citation, Example, Score, TaskResult
@@ -84,36 +85,42 @@ class SelfRefineTask(Task):
             detail={"round": 0, "prediction": samples[0], "target": example.target},
         )
 
-    def evaluate(self, model, limit=None, seed: int = 0) -> TaskResult:
+
+    def evaluate(self, model, limit=None, seed: int = 0, workers: int = 1) -> TaskResult:
         items = self.examples()
         if limit is not None:
             items = items[:limit]
-        per_round: Dict[int, List[float]] = {r: [] for r in range(ROUNDS)}
-        final_scores: List[Score] = []
-        for ex in items:
+
+        def run_item(example: Example):
+            """One item through every refine round. Independent of other items."""
             previous = ""
+            flags = []
             for r in range(ROUNDS):
-                request = self.request_for(ex, condition="r%d" % r)
-                prompt = self.prompt(ex) if r == 0 else self._refine_prompt(ex, previous)
-                request = type(request)(
+                base = self.request_for(example, condition="r%d" % r, seed=seed or None)
+                prompt = self.prompt(example) if r == 0 else self._refine_prompt(example, previous)
+                request = type(base)(
                     prompt=prompt,
                     n=1,
                     temperature=self.temperature,
-                    meta=request.meta,
+                    seed=base.seed,
+                    meta=base.meta,
                 )
-                samples = model.generate(request)
-                previous = samples[0]
-                correct = exact_match(previous, ex.target)
-                per_round[r].append(1.0 if correct else 0.0)
-                if r == ROUNDS - 1:
-                    final_scores.append(
-                        Score(
-                            example_id=ex.id,
-                            value=1.0 if correct else 0.0,
-                            passed=correct,
-                            detail={"round": r, "prediction": previous, "target": ex.target},
-                        )
-                    )
+                previous = model.generate(request)[0]
+                flags.append(1.0 if exact_match(previous, example.target) else 0.0)
+            final = Score(
+                example_id=example.id,
+                value=flags[-1],
+                passed=bool(flags[-1]),
+                detail={"round": ROUNDS - 1, "prediction": previous, "target": example.target},
+            )
+            return flags, final
+
+        outcomes = parallel_map(run_item, items, workers=workers)
+        per_round = {r: [] for r in range(ROUNDS)}
+        for flags, _ in outcomes:
+            for r, flag in enumerate(flags):
+                per_round[r].append(flag)
+        final_scores = [score for _, score in outcomes]
         curve = [
             dict(summarise(per_round[r], seed=seed), round=r, metric="accuracy")
             for r in range(ROUNDS)

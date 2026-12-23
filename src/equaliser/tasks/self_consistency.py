@@ -19,6 +19,8 @@ from __future__ import annotations
 from typing import Dict, List, Sequence, Tuple
 
 from ..metrics import exact_match, majority_vote, numeric_match
+from ..calibration import calibration_summary
+from ..execution import parallel_map
 from ..stats import mcnemar_exact, summarise
 from ..types import Citation, Example, Score, TaskResult
 from .base import Task
@@ -85,15 +87,20 @@ class SelfConsistencyTask(Task):
             },
         )
 
-    def evaluate(self, model, limit=None, seed: int = 0) -> TaskResult:
-        result = super().evaluate(model, limit=limit, seed=seed)
+    def evaluate(self, model, limit=None, seed: int = 0, workers: int = 1) -> TaskResult:
+        result = super().evaluate(model, limit=limit, seed=seed, workers=workers)
         greedy = [1.0 if s.detail.get("greedy_correct") else 0.0 for s in result.scores]
         voted = [s.value for s in result.scores]
         b = sum(1 for g, v in zip(greedy, voted) if g == 0 and v == 1)
         c = sum(1 for g, v in zip(greedy, voted) if g == 1 and v == 0)
+        # The share of sampled paths that agreed is a confidence, and it is one
+        # the model actually produced rather than one we invented. Score it.
+        confidences = [s.detail["votes_for_winner"] / float(self.requires_samples) for s in result.scores]
+        outcomes = [1.0 if s.passed else 0.0 for s in result.scores]
         result.extra.update(
             {
                 "k": self.requires_samples,
+                "calibration": calibration_summary(confidences, outcomes),
                 "conditions": {
                     "greedy_cot": dict(summarise(greedy, seed=seed), metric="accuracy"),
                     "self_consistency": dict(summarise(voted, seed=seed), metric="accuracy"),

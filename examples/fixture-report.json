@@ -1,18 +1,27 @@
 {
   "manifest": {
+    "cache_stats": null,
     "command": "equaliser run --model fixture",
     "config_hash": "6edc3d627baa2c03a33a6733eb1776b45abe1fee878659370d9ba097d9b3b5f7",
-    "duration_seconds": 0.68833,
+    "duration_seconds": 0.427174,
     "equaliser_version": "0.1.0",
-    "finished_at": "2026-12-23T03:13:00.906891+00:00",
-    "git_sha": "40ab418adeaa4abeb49ca27032cb723408b71e93",
+    "finished_at": "2026-12-23T03:23:36.175819+00:00",
+    "git_sha": "8044ede48443ffec9b16a9c4dbb965fa0503c45a",
     "is_fixture": true,
     "limit": null,
     "model": "fixture",
+    "model_stats": {
+      "cache_hits": 0,
+      "calls": 91,
+      "failures": 0,
+      "mean_latency_ms": 0.002,
+      "retries": 0,
+      "total_latency_ms": 0.142
+    },
     "platform": "macOS-27.3-arm64-arm-64bit",
     "python": "3.9.6",
     "seed": 0,
-    "started_at": "2026-12-23T03:13:00.218561+00:00",
+    "started_at": "2026-12-23T03:23:35.748645+00:00",
     "tasks": [
       "cot-reasoning",
       "lost-in-the-middle",
@@ -20,7 +29,8 @@
       "react-tool-use",
       "self-consistency",
       "self-refine"
-    ]
+    ],
+    "workers": 8
   },
   "results": [
     {
@@ -62,6 +72,7 @@
           "standard_right_cot_wrong": 0,
           "standard_wrong_cot_right": 3
         },
+        "minimum_detectable_effect": 0.700396304528242,
         "note": "Exemplars reduced from 8 to 1; the fixture is 8 GSM8K-style items, not the full test split.",
         "paper_exemplars": 8
       },
@@ -232,6 +243,7 @@
           "stdev": 0.4497764451088036
         },
         "is_fixture": true,
+        "minimum_detectable_effect": 0.36168309642441326,
         "n_positions": 10,
         "note": "10 documents, 3 synthetic fact questions; the gap measures positional sensitivity of this fixture.",
         "u_shape_gap": 0.6666666666666667
@@ -568,6 +580,7 @@
           5,
           10
         ],
+        "minimum_detectable_effect": 0.9905099528998362,
         "note": "Numeric answers, not HumanEval code execution; see module docstring.",
         "per_problem": [
           {
@@ -669,6 +682,7 @@
           "stdev": 0.5163977794943223
         },
         "max_steps": 4,
+        "minimum_detectable_effect": 0.8087479899175992,
         "note": "Single-hop lookup over 6 documents; answer-without-tool counts as invalid.",
         "tools": [
           "lookup"
@@ -764,6 +778,41 @@
     },
     {
       "extra": {
+        "calibration": {
+          "bins": 10,
+          "brier": 0.09333333333333334,
+          "direction": "overconfident",
+          "ece": 0.06666666666666665,
+          "mce": 0.19999999999999996,
+          "n": 6,
+          "reliability": [
+            {
+              "accuracy": 0.5,
+              "bin_high": 0.7,
+              "bin_low": 0.6,
+              "confidence": 0.6,
+              "gap": -0.09999999999999998,
+              "n": 2
+            },
+            {
+              "accuracy": 1.0,
+              "bin_high": 0.9,
+              "bin_low": 0.8,
+              "confidence": 0.8,
+              "gap": 0.19999999999999996,
+              "n": 1
+            },
+            {
+              "accuracy": 1.0,
+              "bin_high": 1.0,
+              "bin_low": 0.9,
+              "confidence": 1.0,
+              "gap": 0.0,
+              "n": 3
+            }
+          ],
+          "verdict": "mildly miscalibrated (0.05 <= ECE < 0.10)"
+        },
         "citation": "Wang, Wei, Schuurmans, Le, Chi, Narang, Chowdhery, Zhou (2023). Self-Consistency Improves Chain of Thought Reasoning in Language Models. ICLR 2023 https://arxiv.org/abs/2203.11171",
         "conditions": {
           "greedy_cot": {
@@ -801,6 +850,7 @@
           "greedy_wrong_sc_right": 2,
           "p_value": 0.5
         },
+        "minimum_detectable_effect": 0.8087479899175992,
         "note": "Fixture of 6 items with 5 recorded paths each; not the paper's 8 benchmarks."
       },
       "metric": "accuracy after majority vote over k=5 sampled reasoning paths",
@@ -944,6 +994,7 @@
           "stdev": 0.408248290463863
         },
         "is_fixture": true,
+        "minimum_detectable_effect": 0.8087479899175992,
         "note": "Feedback folded into the refine prompt; exact-match grader, no model judge.",
         "rounds": 4
       },
