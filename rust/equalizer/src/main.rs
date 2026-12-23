@@ -10,6 +10,7 @@
 //! equalizer run -p "make the failing test pass" --test "cargo test" --attempts 3
 //! ```
 
+mod pack;
 mod perplexity;
 mod pipeline;
 mod session;
@@ -23,16 +24,26 @@ const USAGE: &str = "\
 equalizer — Parasource's SWE harness (drives the Perplexity CLI)
 
 USAGE
-  equalizer run [OPTIONS]            run a task, verify it, resume on failure
-  equalizer exec [ARGS...]           pass through to `perplexity computer exec`
-  equalizer doctor                   check the CLI, the plan, and the folder
-  equalizer help                     this text
+  equalizer init [--dir PATH] [--force]  install the Equalizer pack into a repo
+  equalizer run [OPTIONS]                run a task, verify it, resume on failure
+  equalizer exec [ARGS...]               pass through to `perplexity computer exec`
+  equalizer doctor                       check the CLI, the plan, the pack
+  equalizer help                         this text
+
+THE PACK
+  `init` writes the harness's own skills into `.agents/skills/` and standing
+  rules into `AGENTS.md` — the extension points the Perplexity CLI reads natively.
+  Every session the CLI starts in that folder then carries the Equalizer
+  discipline. `run` loads the `equalizer-swe` skill into the session's first
+  message automatically whenever the pack is installed.
 
 RUN OPTIONS
   -p, --prompt <TEXT>       what to build or fix (required)
+      --skill <NAME>        load this skill for the session's first message
+                            (default: equalizer-swe, when the pack is installed)
       --test <CMD>          pass/fail command run after each attempt, e.g. \"cargo test\"
       --attempts <N>        runs in total when verification stays red (default 1)
-      --model <ID>          model id, e.g. deepseek/deepseek-v4.1-flash-1214
+      --model <ID>          model id, e.g. pplx_asi_deepseek_v4_1_flash_1214
       --effort <LEVEL>      reasoning effort the CLI accepts
       --timeout <DUR>       per-run limit handed to the CLI, e.g. 20m
       --resume <SESSION>    continue an existing session url or id
@@ -58,6 +69,7 @@ fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let code = match argv.first().map(String::as_str) {
         Some("run") => cmd_run(&argv[1..]),
+        Some("init") => cmd_init(&argv[1..]),
         Some("exec") => cmd_exec(&argv[1..]),
         Some("doctor") => cmd_doctor(),
         Some("help") | Some("--help") | Some("-h") | None => {
@@ -79,6 +91,7 @@ fn main() {
 
 struct Flags {
     prompt: Option<String>,
+    skill: Option<String>,
     test: Option<String>,
     attempts: usize,
     model: Option<String>,
@@ -96,6 +109,7 @@ struct Flags {
 fn parse_flags(args: &[String]) -> Result<Flags, String> {
     let mut f = Flags {
         prompt: None,
+        skill: None,
         test: None,
         attempts: 1,
         model: None,
@@ -120,6 +134,7 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         };
         match arg {
             "-p" | "--prompt" => f.prompt = Some(take(&mut i, arg)?),
+            "--skill" => f.skill = Some(take(&mut i, arg)?),
             "--test" => f.test = Some(take(&mut i, arg)?),
             "--attempts" => {
                 let v = take(&mut i, arg)?;
@@ -168,6 +183,55 @@ fn in_home(dir: &Path) -> bool {
     }
 }
 
+fn cmd_init(args: &[String]) -> i32 {
+    let mut dir = PathBuf::from(".");
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = args.get(i).cloned().map(PathBuf::from).unwrap_or_else(|| {
+                    eprintln!("equalizer: --dir needs a value");
+                    std::process::exit(2);
+                });
+            }
+            "--force" => force = true,
+            other => {
+                eprintln!("equalizer: unknown option `{other}` for init");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    if !dir.is_dir() {
+        eprintln!("equalizer: --dir {} is not a directory", dir.display());
+        return 2;
+    }
+    match pack::install(&dir, force) {
+        Ok(installed) => {
+            println!("Equalizer pack installed in {}", dir.display());
+            for skill in &installed.skills {
+                println!("  skill    {}", skill.display());
+            }
+            let verb = if installed.agents_created { "created" } else { "merged into" };
+            println!("  agents   {} {verb}", installed.agents.display());
+            if !dir.join(".git").exists() {
+                println!("  note     no .git here; sessions in this folder still read the pack");
+            }
+            println!();
+            println!("The Perplexity CLI loads these natively: sessions started in");
+            println!("this folder carry the skills, and `equalizer run` picks them up");
+            println!("automatically on the session's first message.");
+            0
+        }
+        Err(e) => {
+            eprintln!("equalizer: {e}");
+            2
+        }
+    }
+}
+
 fn cmd_run(args: &[String]) -> i32 {
     let flags = match parse_flags(args) {
         Ok(f) => f,
@@ -196,6 +260,14 @@ fn cmd_run(args: &[String]) -> i32 {
         return 2;
     }
 
+    // Load the pack's task-loop skill on the first message when it is
+    // installed. An explicit --skill wins; none when the pack is absent,
+    // because the CLI would reject a skill that is not there.
+    let skill = flags
+        .skill
+        .clone()
+        .or_else(|| pack::has_pack(&workdir).then(|| pack::SKILL_SWE_NAME.to_string()));
+
     let settings = Settings {
         prompt: &prompt,
         test: flags.test.as_deref(),
@@ -206,6 +278,7 @@ fn cmd_run(args: &[String]) -> i32 {
         resume: flags.resume.as_deref(),
         interactive: flags.interactive,
         max_verify_output: flags.max_verify_output,
+        skill,
     };
 
     let started = stamp();
@@ -336,6 +409,17 @@ fn cmd_exec(args: &[String]) -> i32 {
 fn cmd_doctor() -> i32 {
     println!("equalizer doctor\n");
 
+    // The pack is what makes a folder Equalizer-native, and checking it is
+    // free and local — so it comes first, before anything that can stop the
+    // report early.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if pack::has_pack(&cwd) {
+        println!("  pack       installed — 2 skills in .agents/skills/");
+    } else {
+        println!("  pack       not installed in this folder");
+        println!("              run `equalizer init` to give sessions the task-loop skills");
+    }
+
     let version = Command::new("perplexity").arg("--version").output();
     match &version {
         Ok(out) if out.status.success() => {
@@ -383,6 +467,5 @@ fn cmd_doctor() -> i32 {
         }
         Err(e) => println!("  computer   unknown ({e})"),
     }
-    println!();
     0
 }

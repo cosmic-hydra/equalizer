@@ -330,7 +330,7 @@ fn flags_are_forwarded_to_the_cli() {
         "-p",
         "do the thing",
         "--model",
-        "deepseek/deepseek-v4.1-flash-1214",
+        "pplx_asi_deepseek_v4_1_flash_1214",
         "--effort",
         "high",
         "--timeout",
@@ -339,7 +339,7 @@ fn flags_are_forwarded_to_the_cli() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     let joined = sb.invocations().join("\n");
     let log = joined.as_str();
-    assert!(log.contains("--model deepseek/deepseek-v4.1-flash-1214"), "{log}");
+    assert!(log.contains("--model pplx_asi_deepseek_v4_1_flash_1214"), "{log}");
     assert!(log.contains("--effort high"), "{log}");
     assert!(log.contains("--timeout 20m"), "{log}");
     assert!(log.contains("do the thing"), "{log}");
@@ -397,4 +397,145 @@ fn usage_and_version_do_not_touch_the_cli() {
     assert_eq!(sb.run(&["--version"]).code, 0);
     assert_eq!(sb.run(&["nonsense"]).code, 2);
     assert!(!sb.stub_log().exists());
+}
+
+// ---- the extension pack ----
+
+fn init_pack(sb: &Sandbox) {
+    let out = sb.run(&["init"]);
+    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
+}
+
+#[test]
+fn init_installs_the_pack_and_says_where() {
+    let sb = Sandbox::new("init");
+    let out = sb.run(&["init"]);
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("Equalizer pack installed"), "{}", out.stdout);
+
+    let swe = sb.work().join(".agents/skills/equalizer-swe/SKILL.md");
+    let verify = sb.work().join(".agents/skills/equalizer-verify/SKILL.md");
+    assert!(swe.is_file() && verify.is_file());
+    let text = fs::read_to_string(&swe).unwrap();
+    assert!(text.starts_with("---\n"), "frontmatter the CLI reads must be intact");
+    assert!(text.contains("name: equalizer-swe"));
+    assert!(sb.work().join("AGENTS.md").is_file());
+
+    // A second install must refuse rather than clobber a repo's edits.
+    let again = sb.run(&["init"]);
+    assert_eq!(again.code, 2);
+    assert!(again.stderr.contains("--force"), "{}", again.stderr);
+    assert_eq!(sb.run(&["init", "--force"]).code, 0);
+}
+
+#[test]
+fn init_merges_into_an_existing_agents_file() {
+    let sb = Sandbox::new("merge");
+    fs::write(sb.work().join("AGENTS.md"), "# House rules\n\nReview kindly.\n").unwrap();
+    let out = sb.run(&["init"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let text = fs::read_to_string(sb.work().join("AGENTS.md")).unwrap();
+    assert!(text.contains("House rules"), "human rules must survive init");
+    assert!(text.contains("Equalizer"));
+    // Idempotent: force-install replaces the marked section, nothing grows.
+    sb.run(&["init", "--force"]);
+    let again = fs::read_to_string(sb.work().join("AGENTS.md")).unwrap();
+    assert_eq!(text, again);
+}
+
+#[test]
+fn run_loads_the_pack_skill_on_the_first_message_only() {
+    let sb = Sandbox::new("skill");
+    init_pack(&sb);
+
+    // check.sh fails once, then passes: forces exactly one resume.
+    let check = sb.work().join("check.sh");
+    fs::write(
+        &check,
+        "#!/bin/sh\n\
+         if [ -f \"$PWD/.passed\" ]; then exit 0; fi\n\
+         touch \"$PWD/.passed\"\n\
+         echo 'error[E0308]: mismatched types' >&2\n\
+         exit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&check, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let out = sb.run(&[
+        "run",
+        "-p",
+        "make it compile",
+        "--test",
+        "./check.sh",
+        "--attempts",
+        "3",
+    ]);
+    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
+
+    let calls = sb.invocations();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[0].contains("--skill equalizer-swe"),
+        "the first message must carry the task-loop skill: {}",
+        calls[0]
+    );
+    assert!(
+        !calls[1].contains("--skill"),
+        "a resumed session already has the skill loaded: {}",
+        calls[1]
+    );
+    assert!(calls[1].contains("--resume"), "{}", calls[1]);
+
+    // The failure feedback must lead with the cause.
+    let whole_log = fs::read_to_string(sb.stub_log()).unwrap();
+    assert!(
+        whole_log.contains("First error: error[E0308]: mismatched types"),
+        "feedback must surface the first error before the log:\n{whole_log}"
+    );
+}
+
+#[test]
+fn run_without_the_pack_passes_no_skill() {
+    let sb = Sandbox::new("noskill");
+    let out = sb.run(&["run", "-p", "plain task"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let calls = sb.invocations();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        !calls[0].contains("--skill"),
+        "the CLI would reject a skill that is not installed: {}",
+        calls[0]
+    );
+}
+
+#[test]
+fn explicit_skill_flag_wins() {
+    let sb = Sandbox::new("explicit");
+    init_pack(&sb);
+    let out = sb.run(&["run", "-p", "task", "--skill", "user:release-notes"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        sb.invocations()[0].contains("--skill user:release-notes"),
+        "{}",
+        sb.invocations()[0]
+    );
+}
+
+#[test]
+fn doctor_reports_the_pack_before_anything_can_stop_it() {
+    let sb = Sandbox::new("doctor-pack");
+    let before = sb.run(&["doctor"]);
+    assert!(before.stdout.contains("pack       not installed"), "{}", before.stdout);
+
+    init_pack(&sb);
+    let after = sb.run(&["doctor"]);
+    // The default stub reports Computer as enabled, so doctor completes.
+    // The point under test: the pack line is present in both reports, first,
+    // no matter what the remote side says.
+    assert_eq!(after.code, 0, "{}", after.stdout);
+    assert!(after.stdout.contains("pack       installed"), "{}", after.stdout);
 }

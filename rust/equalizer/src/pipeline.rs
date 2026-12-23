@@ -6,6 +6,7 @@
 //! re-enter the same session with the failure text until the command is green
 //! or the attempt budget runs out.
 
+use crate::pack;
 use crate::perplexity::{self, ExecRequest, ExecResult};
 use serde::Serialize;
 use std::path::Path;
@@ -32,6 +33,8 @@ pub struct Settings<'a> {
     pub resume: Option<&'a str>,
     pub interactive: bool,
     pub max_verify_output: usize,
+    /// Skill loaded on the session's first message, if any.
+    pub skill: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,11 +123,18 @@ fn tail(text: &str, limit: usize) -> String {
 }
 
 fn feedback(v: &Verification) -> String {
+    // Lead with the cause: the model's job starts at the first error, and the
+    // rest of the log is mostly fallout.
+    let first = pack::first_error_line(&v.output)
+        .map(|l| format!("First error: {}\n\n", l.trim()))
+        .unwrap_or_default();
     format!(
         "The verification command failed (exit {}).\n\n\
          Command: {}\n\n\
+         {first}\
          Output:\n{}\n\n\
-         Fix the cause so this command passes. Do not change the command itself.",
+         Fix the cause so this command passes. Re-run the command yourself. \
+         Do not change the command, a test, or CI configuration.",
         v.exit_code, v.command, v.output
     )
 }
@@ -152,6 +162,13 @@ pub fn run(settings: &Settings, workdir: &Path, stamp: &str) -> Result<Outcome, 
             events_path: &events_path,
             answer_path: &answer_path,
             interactive: settings.interactive,
+            // The skill teaches the task loop; it belongs to the session's
+            // first message. A resumed session already carries it.
+            skill: if index == 1 {
+                settings.skill.as_deref()
+            } else {
+                None
+            },
         };
 
         let result: ExecResult = perplexity::exec(&req)?;
@@ -301,6 +318,8 @@ mod tests {
         assert!(text.contains("cargo test"));
         assert!(text.contains("101"));
         assert!(text.contains("assertion failed"));
+        assert!(text.contains("First error: assertion failed"), "{text}");
+        assert!(text.contains("Re-run the command"), "{text}");
     }
 
     #[test]

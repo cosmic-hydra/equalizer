@@ -99,6 +99,9 @@ pub struct ExecRequest<'a> {
     pub events_path: &'a Path,
     pub answer_path: &'a Path,
     pub interactive: bool,
+    /// Skill to load for this run. Only meaningful on a session's first
+    /// message; the CLI keeps loaded skill content for follow-ups.
+    pub skill: Option<&'a str>,
 }
 
 pub struct ExecResult {
@@ -142,6 +145,10 @@ pub fn build_args(req: &ExecRequest) -> Vec<String> {
     if let Some(s) = req.resume {
         args.push("--resume".into());
         args.push(s.into());
+    }
+    if let Some(skill) = req.skill {
+        args.push("--skill".into());
+        args.push(skill.into());
     }
     args.push(req.prompt.into());
     args
@@ -278,13 +285,14 @@ mod tests {
         ExecRequest {
             prompt: "fix the test",
             resume: None,
-            model: Some("deepseek/deepseek-v4.1-flash-1214"),
+            model: Some("pplx_asi_deepseek_v4_1_flash_1214"),
             effort: Some("high"),
             timeout: Some("20m"),
             cwd,
             events_path: events,
             answer_path: answer,
             interactive: false,
+            skill: None,
         }
     }
 
@@ -298,6 +306,19 @@ mod tests {
         assert!(args.contains(&"--no-project".to_string()));
         assert!(args.contains(&"--json".to_string()));
         assert_eq!(args.last().unwrap(), "fix the test");
+    }
+
+    #[test]
+    fn skill_is_passed_through() {
+        let cwd = PathBuf::from("/tmp");
+        let mut a = request(Path::new("/tmp/a"), Path::new("/tmp/e"), &cwd);
+        a.skill = Some("equalizer-swe");
+        let args = build_args(&a);
+        let idx = args.iter().position(|x| x == "--skill").unwrap();
+        assert_eq!(args[idx + 1], "equalizer-swe");
+        let mut b = request(Path::new("/tmp/a"), Path::new("/tmp/e"), &cwd);
+        b.skill = None;
+        assert!(!build_args(&b).contains(&"--skill".to_string()));
     }
 
     #[test]
