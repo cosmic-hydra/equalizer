@@ -22,32 +22,56 @@ react-tool-use      6       ReAct: Synergizing Reasoning and Acting in Language 
 6 tasks
 ```
 
-## Quickstart
+## Install
 
-No dependencies beyond Python 3.9+. No network.
+No dependencies beyond Python 3.9+. No network needed to run.
 
 ```sh
 git clone https://github.com/cosmic-hydra/equaliser
 cd equaliser
-
-PYTHONPATH=src python3 -m equaliser.cli list
-PYTHONPATH=src python3 -m equaliser.cli run --model fixture --out reports
-PYTHONPATH=src python3 -m equaliser.cli verify reports/<stamp>-fixture.json
+uv tool install --editable .      # or: pipx install --editable .
+equaliser --version               # -> equaliser 0.1.0
 ```
 
-`verify` replays a fixture report and fails if any score moves. It is the check
-that makes the reports worth trusting: a report that cannot be replayed is a
-rumour.
+`uv tool install` puts `equaliser` on your `PATH` in an isolated environment, so
+it works from any directory. `pip install --user -e .` does the same if you
+prefer pip. Without installing, `PYTHONPATH=src python3 -m equaliser.cli` is
+equivalent.
+
+```sh
+equaliser list
+equaliser run --model fixture --out reports
+equaliser verify reports/<stamp>-fixture.json
+```
+
+`verify` replays a report and fails if any score moves. For a report from a
+**real model** it replays from the response cache, so it costs nothing and needs
+no network — if any response is missing the replay fails rather than passing on
+partial data.
 
 To measure a real model, point it at any OpenAI-compatible endpoint:
 
+Any OpenAI-compatible endpoint works; three are preset.
+
 ```sh
-export EQUALISER_API_KEY=...
-PYTHONPATH=src python3 -m equaliser.cli run \
-  --model <model-name> \
+# Mistral La Plateforme
+export MISTRAL_API_KEY=...
+equaliser run --provider mistral --model mistral-large-latest --out reports
+
+# OpenRouter (this is where DeepSeek v4.1 Flash is served)
+export OPENROUTER_API_KEY=...
+equaliser run --provider openrouter --model deepseek/deepseek-v4.1-flash-1214 \
+  --limit 3 --workers 8 --trace reports/trace.jsonl --out reports
+```
+
+Anything else, name it explicitly. `--api-key-file` keeps the credential out of
+your shell history:
+
+```sh
+equaliser run --model my-model \
   --endpoint https://api.example.com/v1/chat/completions \
+  --api-key-file ~/.equaliser.key \
   --workers 16 \
-  --trace reports/trace.jsonl \
   --contamination /path/to/reference-corpus.txt \
   --out reports
 ```

@@ -84,19 +84,35 @@ class OpenAICompatibleModel:
         model: str,
         endpoint: str = "https://api.openai.com/v1/chat/completions",
         api_key_env: str = "EQUALISER_API_KEY",
+        api_key_file: Optional[str] = None,
         timeout: float = 120.0,
     ):
         self.name = model
         self.endpoint = endpoint
         self.api_key_env = api_key_env
+        self.api_key_file = api_key_file
         self.timeout = timeout
 
-    def generate(self, request: Request) -> List[str]:
+    def _api_key(self) -> Optional[str]:
+        """Environment first, then a key file. Never written to a report."""
         key = os.environ.get(self.api_key_env)
+        if key:
+            return key.strip()
+        if self.api_key_file:
+            try:
+                with open(self.api_key_file, "r", encoding="utf-8") as fh:
+                    return fh.read().strip() or None
+            except OSError:
+                return None
+        return None
+
+    def generate(self, request: Request) -> List[str]:
+        key = self._api_key()
         if not key:
             raise ModelError(
-                "set %s to use model %r; the fixture adapter is the offline default"
-                % (self.api_key_env, self.name)
+                "no credential for model %r: set %s or pass --api-key-file; "
+                "the fixture adapter is the offline default"
+                % (self.name, self.api_key_env)
             )
         payload = {
             "model": self.name,

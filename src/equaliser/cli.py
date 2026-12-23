@@ -28,13 +28,37 @@ from .report import write_report
 from .runner import build_fixture_model, run_tasks
 
 
+PROVIDERS = {
+    "openai": ("https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY"),
+    "mistral": ("https://api.mistral.ai/v1/chat/completions", "MISTRAL_API_KEY"),
+    "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY"),
+}
+
+
+def _resolve_endpoint(args):
+    if args.endpoint:
+        return args.endpoint
+    if args.provider:
+        return PROVIDERS[args.provider][0]
+    return "https://api.openai.com/v1/chat/completions"
+
+
+def _resolve_key_env(args):
+    if args.api_key_env:
+        return args.api_key_env
+    if args.provider:
+        return PROVIDERS[args.provider][1]
+    return "EQUALISER_API_KEY"
+
+
 def _build_model(args) -> object:
     if args.model == "fixture" or args.model is None:
         return None  # built once the task list is known
     return OpenAICompatibleModel(
         model=args.model,
-        endpoint=args.endpoint,
-        api_key_env=args.api_key_env,
+        endpoint=_resolve_endpoint(args),
+        api_key_env=_resolve_key_env(args),
+        api_key_file=args.api_key_file,
     )
 
 
@@ -58,6 +82,8 @@ def cmd_run(args) -> int:
         cache = ResponseCache(args.cache_dir)
     tracer = Tracer(args.trace) if args.trace else None
     command = "equaliser run --model %s" % args.model
+    if args.provider:
+        command += " --provider %s" % args.provider
     if args.tasks:
         command += " --tasks %s" % ",".join(args.tasks)
     if args.limit:
@@ -150,11 +176,28 @@ def cmd_verify(args) -> int:
     with open(args.report, "r", encoding="utf-8") as fh:
         payload = json.load(fh)
     manifest = payload.get("manifest", {})
-    if not manifest.get("is_fixture"):
-        print("equaliser: only fixture runs can be replayed; %r used model %r" % (args.report, manifest.get("model")))
-        return 2
     tasks = resolve(manifest.get("tasks", []))
-    run = run_tasks(tasks, build_fixture_model(tasks), limit=manifest.get("limit"), seed=manifest.get("seed", 0))
+    if manifest.get("is_fixture"):
+        model = build_fixture_model(tasks)
+        cache = None
+    else:
+        # A report from a real model is replayed from the response cache. If any
+        # entry is missing the adapter raises and this exits non-zero: a partial
+        # replay must never be reported as a pass.
+        model = OpenAICompatibleModel(
+            model=str(manifest.get("model")),
+            endpoint=str(manifest.get("endpoint") or ""),
+            api_key_file=None,
+        )
+        cache = ResponseCache(args.cache_dir)
+    run = run_tasks(
+        tasks,
+        model,
+        limit=manifest.get("limit"),
+        seed=manifest.get("seed", 0),
+        workers=manifest.get("workers", 1),
+        cache=cache,
+    )
     recorded = {r["task"]: r["score"] for r in payload.get("results", [])}
     ok = True
     for r in run.results:
@@ -180,8 +223,11 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("run", help="run tasks against a model")
     rp.add_argument("--tasks", nargs="*", default=None, help="task names (default: all)")
     rp.add_argument("--model", default="fixture", help="'fixture' (default, offline) or a model name")
-    rp.add_argument("--endpoint", default="https://api.openai.com/v1/chat/completions")
-    rp.add_argument("--api-key-env", default="EQUALISER_API_KEY")
+    rp.add_argument("--provider", choices=sorted(PROVIDERS), default=None,
+                    help="preset endpoint and key variable for a known provider")
+    rp.add_argument("--endpoint", default=None)
+    rp.add_argument("--api-key-env", default=None)
+    rp.add_argument("--api-key-file", default=None, help="read the credential from this file")
     rp.add_argument("--limit", type=int, default=None, help="cap items per task (smoke runs)")
     rp.add_argument("--seed", type=int, default=0, help="seed for bootstrap resampling")
     rp.add_argument("--out", default="reports", help="report directory")
@@ -196,6 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     vp = sub.add_parser("verify", help="replay a fixture report and confirm it reproduces")
     vp.add_argument("report", help="path to the JSON report")
+    vp.add_argument("--cache-dir", default=".equaliser-cache", help="cache used to replay a real-model report")
     vp.set_defaults(func=cmd_verify)
 
     cp = sub.add_parser("compare", help="compare two reports with paired inference and Holm correction")

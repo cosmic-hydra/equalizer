@@ -127,6 +127,9 @@ def run_tasks(
         "workers": workers,
         "equaliser_version": __version__,
     }
+    endpoint = getattr(model, "endpoint", None)
+    if endpoint and not getattr(model, "is_fixture", False):
+        config["endpoint"] = endpoint
     # workers is recorded but deliberately excluded from the hash: it changes how
     # fast a run finishes, never what it computes, and hashing it would make two
     # identical runs look like different experiments.
