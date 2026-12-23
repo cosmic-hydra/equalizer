@@ -1,4 +1,4 @@
-# Equaliser report
+# Equalizer report
 
 **Model:** `fixture` · **Tasks:** 6 · **Config hash:** `6edc3d627baa2c03` · **Commit:** `8044ede48443`
 
@@ -154,14 +154,14 @@ Limits: Feedback folded into the refine prompt; exact-match grader, no model jud
 
 | field | value |
 |---|---|
-| equaliser_version | `0.1.0` |
+| equalizer_version | `0.1.0` |
 | python | `3.9.6` |
 | platform | `macOS-27.3-arm64-arm-64bit` |
 | seed | `0` |
 | workers | `8` |
 | started_at | `2026-12-23T03:23:35.748645+00:00` |
 | duration_seconds | `0.427174` |
-| command | `equaliser run --model fixture` |
+| command | `equalizer run --model fixture` |
 
 ## Execution
 
@@ -177,5 +177,5 @@ Limits: Feedback folded into the refine prompt; exact-match grader, no model jud
 ## Reproduce
 
 ```sh
-equaliser run --model fixture
+equalizer run --model fixture
 ```

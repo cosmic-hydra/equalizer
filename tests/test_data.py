@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from equaliser.data import JsonlTask, load_jsonl, load_task_spec
-from equaliser.models import FixtureModel
+from equalizer.data import JsonlTask, load_jsonl, load_task_spec
+from equalizer.models import FixtureModel
 
 SPEC = {
     "name": "my-qa",

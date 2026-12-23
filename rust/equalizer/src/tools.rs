@@ -473,7 +473,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("equaliser-test-{name}-{stamp}"));
+        let path = std::env::temp_dir().join(format!("equalizer-test-{name}-{stamp}"));
         std::fs::create_dir_all(&path).unwrap();
         path
     }

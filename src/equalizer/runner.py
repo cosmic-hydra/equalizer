@@ -125,7 +125,7 @@ def run_tasks(
         "limit": limit,
         "seed": seed,
         "workers": workers,
-        "equaliser_version": __version__,
+        "equalizer_version": __version__,
     }
     endpoint = getattr(model, "endpoint", None)
     if endpoint and not getattr(model, "is_fixture", False):

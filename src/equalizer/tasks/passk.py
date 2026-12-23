@@ -7,11 +7,11 @@ What is implemented: Eq. 1, the unbiased estimator
     pass@k = 1 - C(n-c, k) / C(n, k)
 
 computed with the numerically stable product form, aggregated as the mean over
-problems. ``equaliser.tasks.passk`` also exposes per-problem n and c so anyone
+problems. ``equalizer.tasks.passk`` also exposes per-problem n and c so anyone
 can recompute the aggregate by hand.
 
 Deliberate deviation, stated rather than hidden: HumanEval grades by executing
-generated Python against unit tests. Equaliser does **not** execute model
+generated Python against unit tests. Equalizer does **not** execute model
 output. Running untrusted generated code needs a real sandbox (a separate
 process with dropped privileges, a filesystem jail and a wall clock), and
 pretending a bare ``subprocess`` call is one would be worse than not doing it.

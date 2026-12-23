@@ -2,7 +2,7 @@
 
 import pytest
 
-from equaliser.compare import ComparisonError, compare_reports, render_comparison
+from equalizer.compare import ComparisonError, compare_reports, render_comparison
 
 
 def _report(model, task_rows):

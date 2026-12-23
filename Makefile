@@ -13,16 +13,16 @@ test:
 	$(PYTHON) -m pytest -q
 
 list:
-	$(PYTHON) -m equaliser.cli list
+	$(PYTHON) -m equalizer.cli list
 
 run:
-	$(PYTHON) -m equaliser.cli run --model fixture --out reports
+	$(PYTHON) -m equalizer.cli run --model fixture --out reports
 
 verify:
 	@latest=$$(ls -t reports/*.json 2>/dev/null | head -1); \
 	if [ -z "$$latest" ]; then echo "no report yet: run 'make run' first"; exit 1; fi; \
 	echo "verifying $$latest"; \
-	$(PYTHON) -m equaliser.cli verify "$$latest"
+	$(PYTHON) -m equalizer.cli verify "$$latest"
 
 clean:
 	rm -rf reports __pycache__ .pytest_cache src/*.egg-info
@@ -31,7 +31,7 @@ clean:
 .PHONY: compare trace
 
 compare:
-	@ls -t reports/*.json | sed -n '1p;2p' | xargs -n2 $(PYTHON) -m equaliser.cli compare
+	@ls -t reports/*.json | sed -n '1p;2p' | xargs -n2 $(PYTHON) -m equalizer.cli compare
 
 trace:
-	$(PYTHON) -m equaliser.cli run --model fixture --out reports --trace reports/trace.jsonl
+	$(PYTHON) -m equalizer.cli run --model fixture --out reports --trace reports/trace.jsonl

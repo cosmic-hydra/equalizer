@@ -1,9 +1,9 @@
 """Command line entry point.
 
-    equaliser list
-    equaliser run --model fixture
-    equaliser run --model gpt-x --endpoint https://.../v1/chat/completions
-    equaliser verify reports/<stamp>.json
+    equalizer list
+    equalizer run --model fixture
+    equalizer run --model gpt-x --endpoint https://.../v1/chat/completions
+    equalizer verify reports/<stamp>.json
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def _resolve_key_env(args):
         return args.api_key_env
     if args.provider:
         return PROVIDERS[args.provider][1]
-    return "EQUALISER_API_KEY"
+    return "EQUALIZER_API_KEY"
 
 
 def _build_model(args) -> object:
@@ -81,7 +81,7 @@ def cmd_run(args) -> int:
     if not args.no_cache and not getattr(model, "is_fixture", False):
         cache = ResponseCache(args.cache_dir)
     tracer = Tracer(args.trace) if args.trace else None
-    command = "equaliser run --model %s" % args.model
+    command = "equalizer run --model %s" % args.model
     if args.provider:
         command += " --provider %s" % args.provider
     if args.tasks:
@@ -103,7 +103,7 @@ def cmd_run(args) -> int:
             retries=args.retries,
         )
     except ModelError as exc:
-        print("equaliser: model error: %s" % exc, file=sys.stderr)
+        print("equalizer: model error: %s" % exc, file=sys.stderr)
         return 2
     if args.contamination:
         corpus = open(args.contamination, "r", encoding="utf-8", errors="replace").read()
@@ -147,7 +147,7 @@ def cmd_compare(args) -> int:
             seed=args.seed,
         )
     except ComparisonError as exc:
-        print("equaliser: %s" % exc, file=sys.stderr)
+        print("equalizer: %s" % exc, file=sys.stderr)
         return 2
     print(render_comparison(result))
     if args.out:
@@ -213,8 +213,8 @@ def cmd_verify(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="equaliser", description="Equaliser, a research-grade frontier evaluation harness.")
-    p.add_argument("--version", action="version", version="equaliser %s" % __version__)
+    p = argparse.ArgumentParser(prog="equalizer", description="Equalizer, a research-grade frontier evaluation harness.")
+    p.add_argument("--version", action="version", version="equalizer %s" % __version__)
     sub = p.add_subparsers(dest="command")
 
     lp = sub.add_parser("list", help="list registered paper tasks")
@@ -233,7 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--out", default="reports", help="report directory")
     rp.add_argument("--workers", "-j", type=int, default=8, help="concurrent generations (default 8)")
     rp.add_argument("--retries", type=int, default=2, help="retries per generation on ModelError")
-    rp.add_argument("--cache-dir", default=".equaliser-cache", help="response cache directory")
+    rp.add_argument("--cache-dir", default=".equalizer-cache", help="response cache directory")
     rp.add_argument("--no-cache", action="store_true", help="disable the response cache")
     rp.add_argument("--trace", default=None, help="write a per-generation JSONL trace here")
     rp.add_argument("--contamination", default=None, help="reference corpus to scan for n-gram overlap")
@@ -242,7 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     vp = sub.add_parser("verify", help="replay a fixture report and confirm it reproduces")
     vp.add_argument("report", help="path to the JSON report")
-    vp.add_argument("--cache-dir", default=".equaliser-cache", help="cache used to replay a real-model report")
+    vp.add_argument("--cache-dir", default=".equalizer-cache", help="cache used to replay a real-model report")
     vp.set_defaults(func=cmd_verify)
 
     cp = sub.add_parser("compare", help="compare two reports with paired inference and Holm correction")
@@ -257,7 +257,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     cp2 = sub.add_parser("cache", help="inspect or clear the response cache")
     cp2.add_argument("action", choices=["info", "clear"])
-    cp2.add_argument("--cache-dir", default=".equaliser-cache")
+    cp2.add_argument("--cache-dir", default=".equalizer-cache")
     cp2.set_defaults(func=cmd_cache)
     return p
 

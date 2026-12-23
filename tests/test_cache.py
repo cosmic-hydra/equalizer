@@ -5,8 +5,8 @@ import os
 
 import pytest
 
-from equaliser.cache import CACHE_VERSION, ResponseCache, clear_cache, request_key
-from equaliser.types import Request
+from equalizer.cache import CACHE_VERSION, ResponseCache, clear_cache, request_key
+from equalizer.types import Request
 
 
 def _req(**kw):

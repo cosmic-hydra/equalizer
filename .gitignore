@@ -6,7 +6,7 @@ build/
 dist/
 .venv/
 reports/
-.equaliser-cache/
+.equalizer-cache/
 traces/
 rust/*/target/
 target/

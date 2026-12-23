@@ -23,7 +23,7 @@ impl Session {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                cwd.join(".equaliser").join(format!("session-{stamp}.jsonl"))
+                cwd.join(".equalizer").join(format!("session-{stamp}.jsonl"))
             }
         };
         if let Some(parent) = path.parent() {

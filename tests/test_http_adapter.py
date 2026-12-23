@@ -11,10 +11,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from equaliser.cache import ResponseCache
-from equaliser.execution import InstrumentedModel
-from equaliser.models import ModelError, OpenAICompatibleModel
-from equaliser.types import Request
+from equalizer.cache import ResponseCache
+from equalizer.execution import InstrumentedModel
+from equalizer.models import ModelError, OpenAICompatibleModel
+from equalizer.types import Request
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -68,7 +68,7 @@ def _adapter(server, key="test-key"):
     return OpenAICompatibleModel(
         model="deepseek/deepseek-v4.1-flash-1214",
         endpoint=endpoint,
-        api_key_env="EQUALISER_TEST_KEY",
+        api_key_env="EQUALIZER_TEST_KEY",
         api_key_file=None,
     ), endpoint
 
@@ -78,7 +78,7 @@ def _request(n=1):
 
 
 def test_generates_over_http(monkeypatch, server):
-    monkeypatch.setenv("EQUALISER_TEST_KEY", "test-key")
+    monkeypatch.setenv("EQUALIZER_TEST_KEY", "test-key")
     adapter, _ = _adapter(server)
     assert adapter.generate(_request()) == ["4"]
     seen = server.seen[0]
@@ -88,13 +88,13 @@ def test_generates_over_http(monkeypatch, server):
 
 
 def test_returns_n_choices(monkeypatch, server):
-    monkeypatch.setenv("EQUALISER_TEST_KEY", "test-key")
+    monkeypatch.setenv("EQUALIZER_TEST_KEY", "test-key")
     adapter, _ = _adapter(server)
     assert adapter.generate(_request(n=2)) == ["4", "5"]
 
 
 def test_missing_credential_fails_before_the_network(monkeypatch, server):
-    monkeypatch.delenv("EQUALISER_TEST_KEY", raising=False)
+    monkeypatch.delenv("EQUALIZER_TEST_KEY", raising=False)
     adapter, _ = _adapter(server)
     with pytest.raises(ModelError) as exc:
         adapter.generate(_request())
@@ -103,7 +103,7 @@ def test_missing_credential_fails_before_the_network(monkeypatch, server):
 
 
 def test_key_file_is_read(monkeypatch, server, tmp_path):
-    monkeypatch.delenv("EQUALISER_TEST_KEY", raising=False)
+    monkeypatch.delenv("EQUALIZER_TEST_KEY", raising=False)
     keyfile = tmp_path / "key"
     keyfile.write_text("file-key\n", encoding="utf-8")
     adapter, _ = _adapter(server)
@@ -113,7 +113,7 @@ def test_key_file_is_read(monkeypatch, server, tmp_path):
 
 
 def test_http_error_becomes_model_error(monkeypatch, server):
-    monkeypatch.setenv("EQUALISER_TEST_KEY", "test-key")
+    monkeypatch.setenv("EQUALIZER_TEST_KEY", "test-key")
     server.fail_first = 1
     adapter, _ = _adapter(server)
     with pytest.raises(ModelError) as exc:
@@ -122,7 +122,7 @@ def test_http_error_becomes_model_error(monkeypatch, server):
 
 
 def test_retry_recovers_and_cache_prevents_a_second_call(monkeypatch, server, tmp_path):
-    monkeypatch.setenv("EQUALISER_TEST_KEY", "test-key")
+    monkeypatch.setenv("EQUALIZER_TEST_KEY", "test-key")
     server.fail_first = 2
     adapter, _ = _adapter(server)
     model = InstrumentedModel(
@@ -142,7 +142,7 @@ def test_retry_recovers_and_cache_prevents_a_second_call(monkeypatch, server, tm
 
 
 def test_provider_presets_resolve_endpoint_and_key_variable():
-    from equaliser.cli import PROVIDERS, _resolve_endpoint, _resolve_key_env
+    from equalizer.cli import PROVIDERS, _resolve_endpoint, _resolve_key_env
 
     class Args:
         endpoint = None
@@ -156,7 +156,7 @@ def test_provider_presets_resolve_endpoint_and_key_variable():
 
 
 def test_explicit_endpoint_overrides_provider():
-    from equaliser.cli import _resolve_endpoint
+    from equalizer.cli import _resolve_endpoint
 
     class Args:
         endpoint = "http://localhost:1234/v1/chat/completions"

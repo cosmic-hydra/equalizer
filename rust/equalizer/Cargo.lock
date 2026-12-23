@@ -51,7 +51,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "equaliser"
+name = "equalizer"
 version = "0.1.0"
 dependencies = [
  "serde",

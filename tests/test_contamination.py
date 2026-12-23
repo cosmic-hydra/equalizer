@@ -2,7 +2,7 @@
 
 import pytest
 
-from equaliser.contamination import contamination_scan, ngram_set, overlap_fraction
+from equalizer.contamination import contamination_scan, ngram_set, overlap_fraction
 
 REF = "the quick brown fox jumps over the lazy dog and then runs away again"
 

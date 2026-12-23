@@ -24,7 +24,7 @@ class FixtureModel:
     """Deterministic adapter that replays recorded outputs.
 
     This is the default model, and its honesty matters: it does not answer
-    questions, it replays a table. ``equaliser run`` with ``--model fixture``
+    questions, it replays a table. ``equalizer run`` with ``--model fixture``
     proves the harness, the graders and the statistics work end to end. It says
     nothing about any model's capability, and every report it produces is
     stamped ``fixture`` to stop the number travelling as if it were a result.
@@ -83,7 +83,7 @@ class OpenAICompatibleModel:
         self,
         model: str,
         endpoint: str = "https://api.openai.com/v1/chat/completions",
-        api_key_env: str = "EQUALISER_API_KEY",
+        api_key_env: str = "EQUALIZER_API_KEY",
         api_key_file: Optional[str] = None,
         timeout: float = 120.0,
     ):

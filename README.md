@@ -1,4 +1,4 @@
-# Equaliser
+# Equalizer
 
 **A software-engineering agent.** You run it inside a repository, describe what
 you want, and it reads the code, edits it, runs the tests, and loops until the
@@ -7,20 +7,20 @@ work is done or it runs out of steps.
 Single static binary. No runtime to install.
 
 ```
-$ equaliser -p "the area test is failing, fix it"
+$ equalizer -p "the area test is failing, fix it"
 
 done: area() multiplies now; test passes
 
-[mock · 4 step(s), 0 blocked, session .equaliser/session-1797997046.jsonl]
+[mock · 4 step(s), 0 blocked, session .equalizer/session-1797997046.jsonl]
 ```
 
 ## Build and install
 
 ```sh
-cd rust/equaliser
+cd rust/equalizer
 cargo build --release
-cp target/release/equaliser ~/.local/bin/        # anywhere on PATH
-equaliser --version
+cp target/release/equalizer ~/.local/bin/        # anywhere on PATH
+equalizer --version
 ```
 
 Rust 1.75+. The binary is ~1.9 MB and starts in single-digit milliseconds,
@@ -30,16 +30,16 @@ part you feel.
 ## Use
 
 ```sh
-equaliser                             # interactive session in this repo
-equaliser -p "fix the failing test"   # one task, then exit
-echo "add a --json flag" | equaliser  # task from stdin
+equalizer                             # interactive session in this repo
+equalizer -p "fix the failing test"   # one task, then exit
+echo "add a --json flag" | equalizer  # task from stdin
 ```
 
 Point it at a model:
 
 ```sh
-export EQUALISER_API_KEY=...        # or --api-key-file ~/.equaliser.key
-equaliser -m deepseek/deepseek-v4.1-flash-1214 \
+export EQUALIZER_API_KEY=...        # or --api-key-file ~/.equalizer.key
+equalizer -m deepseek/deepseek-v4.1-flash-1214 \
           --endpoint https://openrouter.ai/api/v1/chat/completions \
           -p "make the tests pass" --allow-bash
 ```
@@ -90,13 +90,13 @@ real boundary, run the agent inside a container or a VM.
 
 ## Context and memory
 
-- `EQUALISER.md` or `AGENTS.md` is discovered by walking up from the working
+- `EQUALIZER.md` or `AGENTS.md` is discovered by walking up from the working
   directory and prepended to the system prompt.
 - Failed attempts become explicit lessons in the system prompt (the Reflexion
   idea), so the agent stops retrying the same refusal instead of looping.
 - The transcript drops oldest observation pairs past a character budget rather
   than truncating the task itself.
-- Every turn is appended to `.equaliser/session-*.jsonl` as it happens, so a
+- Every turn is appended to `.equalizer/session-*.jsonl` as it happens, so a
   crash still leaves a readable record.
 
 ## Environment lesson worth keeping
@@ -114,7 +114,7 @@ PYTHONPYCACHEPREFIX=$(mktemp -d) python3 -m pytest -q
 ## Testing
 
 ```sh
-cd rust/equaliser && cargo test --release     # 14 tests
+cd rust/equalizer && cargo test --release     # 14 tests
 ```
 
 The tools are tested directly: path escape, deny-list, credential markers,
@@ -126,7 +126,7 @@ becomes a passing one without a credential.
 ## Layout
 
 ```
-rust/equaliser/       the agent (this is the product)
+rust/equalizer/       the agent (this is the product)
   src/agent.rs        the loop: one model call, one tool call, one observation
   src/tools.rs        the action space and the guards
   src/model.rs        OpenAI-compatible client + scripted mock
@@ -136,7 +136,7 @@ rust/equaliser/       the agent (this is the product)
 ```
 
 Earlier in this repository's history there is a Python **evaluation** harness
-(`src/equaliser/`, `tests/`). It measures models; it is not this agent and is
+(`src/equalizer/`, `tests/`). It measures models; it is not this agent and is
 not used by it. It remains for reference.
 
 ## Not implemented yet

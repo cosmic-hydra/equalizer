@@ -1,12 +1,12 @@
 [package]
-name = "equaliser"
+name = "equalizer"
 version = "0.1.0"
 edition = "2021"
-description = "Equaliser — a fast software-engineering agent"
+description = "Equalizer — a fast software-engineering agent"
 license = "Apache-2.0"
 
 [[bin]]
-name = "equaliser"
+name = "equalizer"
 path = "src/main.rs"
 
 [dependencies]

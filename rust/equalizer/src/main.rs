@@ -1,4 +1,4 @@
-//! Equaliser — a software-engineering agent.
+//! Equalizer — a software-engineering agent.
 
 mod agent;
 mod model;
@@ -17,18 +17,18 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> String {
     format!(
-        "equaliser {VERSION} — a software-engineering agent
+        "equalizer {VERSION} — a software-engineering agent
 
 USAGE
-  equaliser                      start an interactive session in this repo
-  equaliser -p \"fix the bug\"      run one task and exit
-  echo \"task\" | equaliser         read the task from stdin
+  equalizer                      start an interactive session in this repo
+  equalizer -p \"fix the bug\"      run one task and exit
+  echo \"task\" | equalizer         read the task from stdin
 
 MODEL
-  -m, --model <NAME>        model id (or EQUALISER_MODEL)
+  -m, --model <NAME>        model id (or EQUALIZER_MODEL)
       --endpoint <URL>      OpenAI-compatible chat completions URL
       --api-key-file <P>    read the credential from a file
-      --api-key-env <VAR>   environment variable holding it (EQUALISER_API_KEY)
+      --api-key-env <VAR>   environment variable holding it (EQUALIZER_API_KEY)
       --mock <SCRIPT.json>  replay a scripted trajectory (offline testing)
 
 AGENT
@@ -36,7 +36,7 @@ AGENT
       --allow-bash             permit shell in auto mode
       --max-steps <N>          step budget (default 30)
       --cwd <DIR>              workspace root (default: current directory)
-      --session <PATH>         transcript path (default: .equaliser/session-*.jsonl)
+      --session <PATH>         transcript path (default: .equalizer/session-*.jsonl)
   -v, --verbose                echo every model turn and observation
   -h, --help                   this text
   -V, --version                version"
@@ -61,10 +61,10 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         prompt: None,
-        model: std::env::var("EQUALISER_MODEL").ok(),
+        model: std::env::var("EQUALIZER_MODEL").ok(),
         endpoint: None,
         api_key_file: None,
-        api_key_env: "EQUALISER_API_KEY".to_string(),
+        api_key_env: "EQUALIZER_API_KEY".to_string(),
         mock: None,
         mode: "auto".to_string(),
         allow_bash: false,
@@ -85,7 +85,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("equaliser {VERSION}");
+                println!("equalizer {VERSION}");
                 std::process::exit(0);
             }
             "-v" | "--verbose" => args.verbose = true,
@@ -126,7 +126,7 @@ fn build_model(args: &Args) -> Result<Box<dyn Model>, String> {
     let model = args
         .model
         .clone()
-        .ok_or_else(|| "no model: pass --model <name> or set EQUALISER_MODEL".to_string())?;
+        .ok_or_else(|| "no model: pass --model <name> or set EQUALIZER_MODEL".to_string())?;
     let client = OpenAiModel::new(
         &model,
         args.endpoint.as_deref(),
@@ -141,14 +141,14 @@ fn run_one(args: &Args, task: &str) -> i32 {
     let cwd = match args.cwd.canonicalize() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("equaliser: cannot use {}: {e}", args.cwd.display());
+            eprintln!("equalizer: cannot use {}: {e}", args.cwd.display());
             return 2;
         }
     };
     let mut model = match build_model(args) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("equaliser: {e}");
+            eprintln!("equalizer: {e}");
             return 2;
         }
     };
@@ -181,7 +181,7 @@ fn run_one(args: &Args, task: &str) -> i32 {
             }
         }
         Err(e) => {
-            eprintln!("equaliser: {e}");
+            eprintln!("equalizer: {e}");
             1
         }
     }
@@ -191,7 +191,7 @@ fn main() {
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("equaliser: {e}");
+            eprintln!("equalizer: {e}");
             std::process::exit(2);
         }
     };
@@ -206,14 +206,14 @@ fn main() {
         if stdin.lock().read_to_string(&mut buffer).is_ok() && !buffer.trim().is_empty() {
             std::process::exit(run_one(&args, buffer.trim()));
         }
-        eprintln!("equaliser: no task on stdin");
+        eprintln!("equalizer: no task on stdin");
         std::process::exit(2);
     }
 
-    println!("equaliser {VERSION} — {} (mode {})", args.cwd.display(), args.mode);
+    println!("equalizer {VERSION} — {} (mode {})", args.cwd.display(), args.mode);
     println!("type a task, or `exit`. Ctrl-C to abort.\n");
     loop {
-        print!("equaliser> ");
+        print!("equalizer> ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {

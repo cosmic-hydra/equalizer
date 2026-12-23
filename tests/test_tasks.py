@@ -4,15 +4,15 @@ by hand, rather than against whatever the implementation happened to produce.
 
 import pytest
 
-from equaliser.models import FixtureModel
-from equaliser.runner import build_fixture_model
-from equaliser.stats import pass_at_k_exact
-from equaliser.tasks.cot import ChainOfThoughtTask
-from equaliser.tasks.lost_in_the_middle import LostInTheMiddleTask
-from equaliser.tasks.passk import PassAtKTask
-from equaliser.tasks.react import ReactTask, parse_step
-from equaliser.tasks.self_consistency import SelfConsistencyTask
-from equaliser.tasks.self_refine import SelfRefineTask
+from equalizer.models import FixtureModel
+from equalizer.runner import build_fixture_model
+from equalizer.stats import pass_at_k_exact
+from equalizer.tasks.cot import ChainOfThoughtTask
+from equalizer.tasks.lost_in_the_middle import LostInTheMiddleTask
+from equalizer.tasks.passk import PassAtKTask
+from equalizer.tasks.react import ReactTask, parse_step
+from equalizer.tasks.self_consistency import SelfConsistencyTask
+from equalizer.tasks.self_refine import SelfRefineTask
 
 _EXPECTED_DISTRACTORS = [
     "The Orrin telescope has a primary mirror 7.4 metres across.",

@@ -4,10 +4,10 @@ import json
 
 import pytest
 
-from equaliser.cache import ResponseCache, request_key
-from equaliser.execution import InstrumentedModel, Tracer, parallel_map
-from equaliser.models import FixtureModel, ModelError
-from equaliser.types import Request
+from equalizer.cache import ResponseCache, request_key
+from equalizer.execution import InstrumentedModel, Tracer, parallel_map
+from equalizer.models import FixtureModel, ModelError
+from equalizer.types import Request
 
 
 class FlakyModel:

@@ -1,6 +1,6 @@
-"""Equaliser — a research-grade frontier evaluation harness.
+"""Equalizer — a research-grade frontier evaluation harness.
 
-Equaliser is the evaluation harness for Parasource. It exists to make one
+Equalizer is the evaluation harness for Parasource. It exists to make one
 thing hard to fake: the number a model is credited with.
 
 Every task in this package is a re-implementation of a published paper's

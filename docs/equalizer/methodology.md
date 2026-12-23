@@ -1,6 +1,6 @@
 # Methodology
 
-What makes a number from Equaliser reportable, and what does not.
+What makes a number from Equalizer reportable, and what does not.
 
 ## 1. The score is never alone
 
@@ -56,7 +56,7 @@ limit, the exact command, timestamps, and a `config_hash` over the
 configuration. Two reports can be compared without trusting the prose around
 them.
 
-`equaliser verify <report.json>` replays a fixture report and exits non-zero if
+`equalizer verify <report.json>` replays a fixture report and exits non-zero if
 any score moves or the config hash differs. This is the strongest claim the
 harness makes about itself, and it is a check anyone can run.
 
@@ -89,7 +89,7 @@ which is the point: the fixture exercises the same code path.
   real sandbox; a bare subprocess is not one, so that is out of scope rather
   than silently unsafe. See `tasks/passk.py`.
 - No contamination analysis. Any published benchmark may be in a model's
-  training data; Equaliser does not attempt to detect that, and does not imply
+  training data; Equalizer does not attempt to detect that, and does not imply
   otherwise.
 
 ## 8. Execution is part of the result
@@ -127,7 +127,7 @@ question: how many items a 5-point difference would need.
 
 ## 10. Comparing two models
 
-`equaliser compare` aligns by `example_id`, never by position. It then reports,
+`equalizer compare` aligns by `example_id`, never by position. It then reports,
 per task:
 
 - the paired bootstrap interval on the difference (items shared, correlation

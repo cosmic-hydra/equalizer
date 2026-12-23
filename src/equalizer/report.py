@@ -126,7 +126,7 @@ def _detail(result: Any) -> List[str]:
 def render_markdown(run) -> str:
     m = run.manifest
     lines: List[str] = []
-    lines.append("# Equaliser report")
+    lines.append("# Equalizer report")
     lines.append("")
     lines.append(
         "**Model:** `%s` · **Tasks:** %d · **Config hash:** `%s` · **Commit:** `%s`"
@@ -168,7 +168,7 @@ def render_markdown(run) -> str:
     lines.append("## Manifest")
     lines.append("")
     keys = [
-        "equaliser_version",
+        "equalizer_version",
         "python",
         "platform",
         "seed",
@@ -216,7 +216,7 @@ def render_markdown(run) -> str:
     lines.append("## Reproduce")
     lines.append("")
     lines.append("```sh")
-    lines.append(m.get("command") or "equaliser run --model fixture")
+    lines.append(m.get("command") or "equalizer run --model fixture")
     lines.append("```")
     lines.append("")
     return "\n".join(lines)

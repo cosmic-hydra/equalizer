@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "equaliser"
+name = "equalizer"
 version = "0.1.0"
-description = "Equaliser: a research-grade frontier evaluation harness (Parasource)"
+description = "Equalizer: a research-grade frontier evaluation harness (Parasource)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
@@ -16,7 +16,7 @@ dependencies = []
 dev = ["pytest>=7"]
 
 [project.scripts]
-equaliser = "equaliser.cli:main"
+equalizer = "equalizer.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -58,7 +58,7 @@ Fixture: `(n,c)` = (10,10), (10,5), (10,2), (10,0) → pass@1 0.425, pass@5 0.69
 pass@10 0.750.
 
 **Not implemented, deliberately.** HumanEval grades by executing generated Python
-against unit tests. Equaliser does not execute model output. A correct sandbox
+against unit tests. Equalizer does not execute model output. A correct sandbox
 needs a separate process, dropped privileges, a filesystem jail and a wall clock;
 a bare `subprocess.run` is not a sandbox, and shipping one behind a flag would put
 arbitrary model-authored code on the operator's machine. The task therefore grades
@@ -114,7 +114,7 @@ search APIs and multi-hop questions. This is a 6-document single-hop lookup.
 
 ## Adding a seventh paper
 
-1. One module under `src/equaliser/tasks/`, exporting a `Task` subclass.
+1. One module under `src/equalizer/tasks/`, exporting a `Task` subclass.
 2. Set `paper` to a `Citation`. The registry rejects a task without one.
 3. Implement `examples()`, `prompt()`, `grade()`, and `fixture_table()`.
 4. Own the aggregation if the paper's aggregate is not a mean of per-item scores —

@@ -2,7 +2,7 @@
 
 import pytest
 
-from equaliser.metrics import (
+from equalizer.metrics import (
     accuracy,
     contains_match,
     exact_match,
@@ -12,7 +12,7 @@ from equaliser.metrics import (
     unigram_f1,
     vote_accuracy,
 )
-from equaliser.types import normalise_answer
+from equalizer.types import normalise_answer
 
 
 def test_normalise_takes_the_answer_clause():

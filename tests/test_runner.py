@@ -5,10 +5,10 @@ import os
 
 import pytest
 
-from equaliser.cli import main
-from equaliser.models import FixtureModel, ModelError
-from equaliser.registry import all_tasks, resolve
-from equaliser.runner import build_fixture_model, run_tasks
+from equalizer.cli import main
+from equalizer.models import FixtureModel, ModelError
+from equalizer.registry import all_tasks, resolve
+from equalizer.runner import build_fixture_model, run_tasks
 
 
 def test_every_registered_task_has_a_citation():
@@ -51,21 +51,21 @@ def test_manifest_records_the_essentials():
     tasks = resolve(["pass-at-k"])
     run = run_tasks(tasks, build_fixture_model(tasks))
     m = run.manifest
-    for key in ("equaliser_version", "git_sha", "python", "platform", "started_at", "finished_at"):
+    for key in ("equalizer_version", "git_sha", "python", "platform", "started_at", "finished_at"):
         assert m[key], key
     assert m["is_fixture"] is True
 
 
 def test_fixture_model_refuses_to_invent_an_output():
     model = FixtureModel({("t", "", "x"): ["a"]})
-    from equaliser.types import Request
+    from equalizer.types import Request
 
     with pytest.raises(ModelError):
         model.generate(Request(prompt="p", meta={"task": "t", "condition": "", "example_id": "missing"}))
 
 
 def test_fixture_model_cycles_samples_deterministically():
-    from equaliser.types import Request
+    from equalizer.types import Request
 
     model = FixtureModel({("t", "", "x"): ["a", "b"]})
     samples = model.generate(Request(prompt="p", n=5, meta={"task": "t", "condition": "", "example_id": "x"}))

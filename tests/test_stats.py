@@ -9,7 +9,7 @@ import math
 
 import pytest
 
-from equaliser.stats import (
+from equalizer.stats import (
     bootstrap_ci,
     mcnemar_exact,
     mean,

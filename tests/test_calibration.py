@@ -2,7 +2,7 @@
 
 import pytest
 
-from equaliser.calibration import (
+from equalizer.calibration import (
     brier_score,
     calibration_summary,
     expected_calibration_error,

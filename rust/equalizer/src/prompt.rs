@@ -10,7 +10,7 @@ pub fn system_prompt(cwd: &Path, mode: &str, allow_bash: bool, notes: &[String])
     let project = load_project_context(cwd);
     let mut out = String::new();
     out.push_str(
-        "You are Equaliser, a software-engineering agent working inside a real repository.\n\n\
+        "You are Equalizer, a software-engineering agent working inside a real repository.\n\n\
 You act by emitting ONE tool call per turn, as a fenced json block and nothing else:\n\n\
 ```json\n{\"thought\": \"why\", \"tool\": \"view\", \"args\": {\"path\": \"src/main.rs\"}}\n```\n\n\
 Tools:\n\
@@ -39,7 +39,7 @@ test keeps failing after a correct edit, re-run it with a throwaway cache prefix
         cwd.display()
     ));
     if !project.is_empty() {
-        out.push_str("Project instructions (from EQUALISER.md / AGENTS.md):\n");
+        out.push_str("Project instructions (from EQUALIZER.md / AGENTS.md):\n");
         out.push_str(&project);
         out.push_str("\n\n");
     }
@@ -53,11 +53,11 @@ test keeps failing after a correct edit, re-run it with a throwaway cache prefix
     out
 }
 
-/// Nearest EQUALISER.md or AGENTS.md, walking up from the working directory.
+/// Nearest EQUALIZER.md or AGENTS.md, walking up from the working directory.
 fn load_project_context(cwd: &Path) -> String {
     let mut dir = Some(cwd);
     while let Some(current) = dir {
-        for name in ["EQUALISER.md", "AGENTS.md"] {
+        for name in ["EQUALIZER.md", "AGENTS.md"] {
             let candidate = current.join(name);
             if let Ok(text) = std::fs::read_to_string(&candidate) {
                 let trimmed: String = text.chars().take(4_000).collect();

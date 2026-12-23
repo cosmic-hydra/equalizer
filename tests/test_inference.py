@@ -6,7 +6,7 @@ arithmetic done in the test rather than against the implementation's output.
 
 import pytest
 
-from equaliser.stats import (
+from equalizer.stats import (
     holm_bonferroni,
     minimum_detectable_effect,
     paired_bootstrap_ci,
