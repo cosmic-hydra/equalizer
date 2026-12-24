@@ -1,55 +1,62 @@
 //! Equalizer — Parasource's SWE harness.
 //!
-//! Equalizer uses the Perplexity CLI as its base: `perplexity computer exec`
-//! runs the task, and Equalizer wraps it with what a software workflow needs —
-//! a verification command, a bounded resume loop that feeds failures back into
-//! the same session, structured run records, and a remedy for every way the CLI
-//! can stop.
+//! Equalizer drives the Perplexity Agent API directly: pay-as-you-go, no
+//! subscription, tools the harness executes itself in the working copy. What
+//! the harness adds on top of a bare API call is what a software workflow
+//! needs — a declared tool set, a verification command, a bounded resume loop
+//! that feeds failures back into the same conversation, structured run
+//! records, and a remedy for every way the API can stop.
 //!
 //! ```text
 //! equalizer run -p "make the failing test pass" --test "cargo test" --attempts 3
 //! ```
 
+mod agent;
 mod pack;
-mod perplexity;
 mod pipeline;
+mod prompt;
 mod session;
+mod tools;
 
 use pipeline::Settings;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
-equalizer — Parasource's SWE harness (drives the Perplexity CLI)
+equalizer — Parasource's SWE harness (drives the Perplexity Agent API)
 
 USAGE
   equalizer init [--dir PATH] [--force]  install the Equalizer pack into a repo
   equalizer run [OPTIONS]                run a task, verify it, resume on failure
-  equalizer exec [ARGS...]               pass through to `perplexity computer exec`
-  equalizer doctor                       check the CLI, the plan, the pack
+  equalizer doctor                       check the pack, the API key, the endpoint
   equalizer help                         this text
+
+THE ENGINE
+  Pay-as-you-go API, no subscription: set PERPLEXITY_API_KEY from
+  perplexity.ai/account/api and Equalizer never needs a paid plan. Each run
+  calls POST /v1/agent with the repository's rules and skills composed into
+  the system prompt, and executes the model's tool calls (bash, read_file,
+  write_file, edit_file) locally in the working copy.
 
 THE PACK
   `init` writes the harness's own skills into `.agents/skills/` and standing
-  rules into `AGENTS.md` — the extension points the Perplexity CLI reads natively.
-  Every session the CLI starts in that folder then carries the Equalizer
-  discipline. `run` loads the `equalizer-swe` skill into the session's first
-  message automatically whenever the pack is installed.
+  rules into `AGENTS.md`. `run` loads the `equalizer-swe` skill into the system
+  prompt automatically whenever the pack is installed.
 
 RUN OPTIONS
   -p, --prompt <TEXT>       what to build or fix (required)
-      --skill <NAME>        load this skill for the session's first message
+      --skill <NAME>        load this skill into the system prompt; repeatable
                             (default: equalizer-swe, when the pack is installed)
       --test <CMD>          pass/fail command run after each attempt, e.g. \"cargo test\"
       --attempts <N>        runs in total when verification stays red (default 1)
-      --model <ID>          model id, e.g. pplx_asi_deepseek_v4_1_flash_1214
-      --effort <LEVEL>      reasoning effort the CLI accepts
-      --timeout <DUR>       per-run limit handed to the CLI, e.g. 20m
-      --resume <SESSION>    continue an existing session url or id
+      --model <ID>          Agent API model id, e.g. openai/gpt-6.2-sol (the default)
+      --effort <LEVEL>      a tuned model bundle instead of a bare model
+      --max-steps <N>       bound on tool-calling rounds per attempt (default 40)
+      --timeout <DUR>       per-attempt wall clock, e.g. 20m
+      --resume <RUN>        continue a previous run: its stamp, or a path to
+                            its .equalizer/runs/<stamp>/conversation.json
       --dir <PATH>          working copy to run in (default: here)
-      --max-verify-output <N>  bytes of verification log to keep (default 4000)
-      --interactive         stop and report when the session asks a question
+      --max-verify-output <N>  characters of verification log to keep (default 4000)
       --json                print the whole report as one JSON object
       --events <PATH>       write the merged NDJSON event stream here
       --out <PATH>          write the report here
@@ -57,12 +64,9 @@ RUN OPTIONS
 EXIT
   0  finished and verified (or finished, when no --test was given)
   1  finished but verification failed
-  2  the CLI could not run, or bad usage
-  3  the CLI stopped for its own reason (auth, plan, credits, timeout)
-
-The CLI's own exit codes are interpreted for you: code 6 (Computer not on the
-plan), 9 (credits), 5 (needs input), 124 (timeout) and the rest each produce a
-named outcome and a remedy instead of a bare number.
+  2  bad usage
+  3  the API stopped for its own reason: no key, no credit, rate limit,
+     unreachable, timeout — each with a named remedy in the report
 ";
 
 fn main() {
@@ -70,7 +74,6 @@ fn main() {
     let code = match argv.first().map(String::as_str) {
         Some("run") => cmd_run(&argv[1..]),
         Some("init") => cmd_init(&argv[1..]),
-        Some("exec") => cmd_exec(&argv[1..]),
         Some("doctor") => cmd_doctor(),
         Some("help") | Some("--help") | Some("-h") | None => {
             print!("{USAGE}");
@@ -91,16 +94,16 @@ fn main() {
 
 struct Flags {
     prompt: Option<String>,
-    skill: Option<String>,
+    skills: Vec<String>,
     test: Option<String>,
     attempts: usize,
     model: Option<String>,
     effort: Option<String>,
+    max_steps: usize,
     timeout: Option<String>,
     resume: Option<String>,
     dir: PathBuf,
     max_verify_output: usize,
-    interactive: bool,
     json: bool,
     events: Option<PathBuf>,
     out: Option<PathBuf>,
@@ -109,16 +112,16 @@ struct Flags {
 fn parse_flags(args: &[String]) -> Result<Flags, String> {
     let mut f = Flags {
         prompt: None,
-        skill: None,
+        skills: Vec::new(),
         test: None,
         attempts: 1,
         model: None,
         effort: None,
+        max_steps: 40,
         timeout: None,
         resume: None,
         dir: PathBuf::from("."),
         max_verify_output: 4000,
-        interactive: false,
         json: false,
         events: None,
         out: None,
@@ -134,7 +137,7 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         };
         match arg {
             "-p" | "--prompt" => f.prompt = Some(take(&mut i, arg)?),
-            "--skill" => f.skill = Some(take(&mut i, arg)?),
+            "--skill" => f.skills.push(take(&mut i, arg)?),
             "--test" => f.test = Some(take(&mut i, arg)?),
             "--attempts" => {
                 let v = take(&mut i, arg)?;
@@ -144,6 +147,12 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--model" => f.model = Some(take(&mut i, arg)?),
             "--effort" => f.effort = Some(take(&mut i, arg)?),
+            "--max-steps" => {
+                let v = take(&mut i, arg)?;
+                f.max_steps = v
+                    .parse()
+                    .map_err(|_| format!("--max-steps wants a number, got `{v}`"))?;
+            }
             "--timeout" => f.timeout = Some(take(&mut i, arg)?),
             "--resume" => f.resume = Some(take(&mut i, arg)?),
             "--dir" => f.dir = PathBuf::from(take(&mut i, arg)?),
@@ -155,7 +164,6 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--events" => f.events = Some(PathBuf::from(take(&mut i, arg)?)),
             "--out" => f.out = Some(PathBuf::from(take(&mut i, arg)?)),
-            "--interactive" => f.interactive = true,
             "--json" => f.json = true,
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -220,9 +228,8 @@ fn cmd_init(args: &[String]) -> i32 {
                 println!("  note     no .git here; sessions in this folder still read the pack");
             }
             println!();
-            println!("The Perplexity CLI loads these natively: sessions started in");
-            println!("this folder carry the skills, and `equalizer run` picks them up");
-            println!("automatically on the session's first message.");
+            println!("`equalizer run` in this folder loads the skills into the system");
+            println!("prompt automatically; the rules in AGENTS.md apply to every run.");
             0
         }
         Err(e) => {
@@ -250,8 +257,7 @@ fn cmd_run(args: &[String]) -> i32 {
         eprintln!("equalizer: --dir {} is not a directory", workdir.display());
         return 2;
     }
-    // The CLI refuses to run in a home folder without --allow-home, and a SWE
-    // run in $HOME is a mistake anyway: say so before spending anything.
+    // A SWE run in $HOME is a mistake: say so before spending anything.
     if in_home(&workdir) {
         eprintln!(
             "equalizer: refusing to run in your home folder.\n\
@@ -260,13 +266,14 @@ fn cmd_run(args: &[String]) -> i32 {
         return 2;
     }
 
-    // Load the pack's task-loop skill on the first message when it is
-    // installed. An explicit --skill wins; none when the pack is absent,
-    // because the CLI would reject a skill that is not there.
-    let skill = flags
-        .skill
-        .clone()
-        .or_else(|| pack::has_pack(&workdir).then(|| pack::SKILL_SWE_NAME.to_string()));
+    // The pack's task-loop skill loads by default when installed; an explicit
+    // --skill wins; without the pack, none — an invented skill name would
+    // only add a "not found" note to the prompt.
+    let skills = if flags.skills.is_empty() {
+        prompt::default_skills(&workdir)
+    } else {
+        flags.skills.clone()
+    };
 
     let settings = Settings {
         prompt: &prompt,
@@ -274,11 +281,11 @@ fn cmd_run(args: &[String]) -> i32 {
         attempts: flags.attempts,
         model: flags.model.as_deref(),
         effort: flags.effort.as_deref(),
+        max_steps: flags.max_steps,
         timeout: flags.timeout.as_deref(),
         resume: flags.resume.as_deref(),
-        interactive: flags.interactive,
+        skills,
         max_verify_output: flags.max_verify_output,
-        skill,
     };
 
     let started = stamp();
@@ -319,11 +326,7 @@ fn cmd_run(args: &[String]) -> i32 {
         print_human(report, &workdir, &outcome.workdir);
     }
 
-    if report.success && (report.verified || report.test.is_none()) {
-        if !report.verified {
-            // Nothing was checked; do not let a green exit imply correctness.
-            return if report.test.is_none() { 0 } else { 1 };
-        }
+    if report.success {
         0
     } else if report.stopped == "Finished" {
         1
@@ -342,11 +345,12 @@ fn print_human(report: &pipeline::Report, workdir: &Path, scratch: &Path) {
             None => "STOP",
         };
         println!(
-            "  attempt {}/{}  {mark}  {:.1}s  {} events",
+            "  attempt {}/{}  {mark}  {:.1}s  {} steps, {} tool calls",
             attempt.index,
             report.attempts_used,
             attempt.seconds,
-            attempt.event_count
+            attempt.steps,
+            attempt.tool_calls
         );
         if let Some(v) = &attempt.verification {
             if !v.passed {
@@ -357,8 +361,9 @@ fn print_human(report: &pipeline::Report, workdir: &Path, scratch: &Path) {
         }
     }
     println!();
-    if let Some(url) = &report.session_url {
-        println!("  session   {url}");
+    println!("  run       {}", report.run);
+    if let Some(conversation) = &report.conversation {
+        println!("  conversation {conversation}");
     }
     println!("  state     {}", report.stopped);
     if report.verified {
@@ -367,8 +372,7 @@ fn print_human(report: &pipeline::Report, workdir: &Path, scratch: &Path) {
             report.test.clone().unwrap_or_default()
         );
     } else if report.stopped != "Finished" {
-        // The session never completed, so the command never got a chance.
-        println!("  verified  no — the session stopped before verification ran");
+        println!("  verified  no — the run stopped before verification ran");
     } else if report.test.is_some() {
         println!(
             "  verified  no — `{}` never passed",
@@ -377,8 +381,11 @@ fn print_human(report: &pipeline::Report, workdir: &Path, scratch: &Path) {
     } else {
         println!("  verified  no verification command was given");
     }
-    if report.total_credits > 0.0 {
-        println!("  credits   {:.3}", report.total_credits);
+    if report.total_cost > 0.0 {
+        println!(
+            "  cost      ${:.4}  ({} in / {} out tokens)",
+            report.total_cost, report.total_input_tokens, report.total_output_tokens
+        );
     }
     println!(
         "  records   {}",
@@ -391,18 +398,16 @@ fn print_human(report: &pipeline::Report, workdir: &Path, scratch: &Path) {
     }
 }
 
-fn cmd_exec(args: &[String]) -> i32 {
-    match Command::new("perplexity")
-        .arg("computer")
-        .arg("exec")
-        .args(args)
-        .status()
-    {
-        Ok(status) => status.code().unwrap_or(2),
-        Err(e) => {
-            eprintln!("equalizer: cannot run `perplexity`: {e}");
-            2
-        }
+/// The API origin, for the doctor's free reachability probe.
+fn api_origin() -> String {
+    let endpoint = agent::endpoint();
+    match endpoint.split_once("://") {
+        Some((_, rest)) => format!(
+            "{}://{}",
+            endpoint.split("://").next().unwrap_or("https"),
+            rest.split('/').next().unwrap_or("api.perplexity.ai")
+        ),
+        None => "https://api.perplexity.ai".to_string(),
     }
 }
 
@@ -414,58 +419,47 @@ fn cmd_doctor() -> i32 {
     // report early.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if pack::has_pack(&cwd) {
-        println!("  pack       installed — 2 skills in .agents/skills/");
+        println!("  pack      installed — 2 skills in .agents/skills/");
     } else {
-        println!("  pack       not installed in this folder");
-        println!("              run `equalizer init` to give sessions the task-loop skills");
+        println!("  pack      not installed in this folder");
+        println!("             run `equalizer init` to give runs the task-loop skills");
     }
 
-    let version = Command::new("perplexity").arg("--version").output();
-    match &version {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            println!("  cli        ok  {text}");
+    let mut ready = true;
+
+    // The key is never printed, only named.
+    match agent::api_key() {
+        Some(_) => println!("  key       set ({}PERPLEXITY_API_KEY)",
+            if std::env::var("EQUALIZER_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false) { "EQUALIZER_API_KEY; " } else { "" }),
+        None => {
+            ready = false;
+            println!("  key       NOT SET");
+            println!("             generate one at perplexity.ai/account/api, then:");
+            println!("             export PERPLEXITY_API_KEY=pplx-…");
         }
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            println!("  cli        present but failing: {text}");
-        }
+    }
+
+    let origin = api_origin();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    match agent.get(&origin).call() {
+        Ok(_) => println!("  endpoint  reachable  {origin}"),
+        Err(ureq::Error::Status(_, _)) => println!("  endpoint  reachable  {origin}"),
         Err(e) => {
-            println!("  cli        MISSING ({e})");
-            println!("\n  install it, then try again: https://github.com/perplexityai/perplexity\n");
-            return 2;
+            ready = false;
+            println!("  endpoint  UNREACHABLE  {origin}");
+            println!("             {e}");
         }
     }
 
-    // `computer status` is the authoritative answer on whether runs can start.
-    match Command::new("perplexity")
-        .args(["computer", "status"])
-        .output()
-    {
-        Ok(out) => {
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let text = text.trim();
-            if text.to_lowercase().contains("not available") || text.to_lowercase().contains("paid") {
-                println!("  computer   NOT ENABLED");
-                for line in text.lines() {
-                    println!("             {}", line.trim());
-                }
-                println!(
-                    "\n  Equalizer drives `perplexity computer exec`, so it needs the same\n  \
-                     access the CLI does. This account has none."
-                );
-                return 3;
-            }
-            println!("  computer   enabled");
-            for line in text.lines().take(6) {
-                println!("             {}", line.trim());
-            }
-        }
-        Err(e) => println!("  computer   unknown ({e})"),
+    println!("  model     default {}", agent::DEFAULT_MODEL);
+    println!();
+    if ready {
+        println!("  ready to run. Pay-as-you-go: no subscription is required.");
+        0
+    } else {
+        println!("  fix the lines above, then run `equalizer doctor` again.");
+        3
     }
-    0
 }

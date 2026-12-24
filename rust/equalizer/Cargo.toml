@@ -1,9 +1,9 @@
 [package]
 name = "equalizer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
-description = "Equalizer — Parasource's SWE harness, built on the Perplexity CLI"
+description = "Equalizer — Parasource's SWE harness, built on the Perplexity Agent API"
 license = "MIT"
 
 [[bin]]
@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
 
 [profile.release]
 opt-level = 3

@@ -2,7 +2,8 @@
 //!
 //! Every attempt leaves a line on disk under `.equalizer/run.jsonl` in the
 //! working copy. A long job that spans hours should be auditable afterwards:
-//! which prompt, which session, what the verification said, what it cost.
+//! which prompt, what the verification said, what it cost in tokens and
+//! dollars.
 
 use crate::pipeline::Report;
 use serde_json::json;
@@ -35,8 +36,6 @@ impl Recorder {
     }
 
     pub fn events(&mut self, events: &[serde_json::Value]) {
-        // The event stream is already NDJSON from the CLI; keep it separate so
-        // the run log stays one line per attempt.
         if events.is_empty() {
             return;
         }
@@ -57,7 +56,11 @@ impl Recorder {
                     "stopped": a.stopped,
                     "ok": a.ok,
                     "seconds": a.seconds,
-                    "credits": a.credits,
+                    "steps": a.steps,
+                    "tool_calls": a.tool_calls,
+                    "input_tokens": a.input_tokens,
+                    "output_tokens": a.output_tokens,
+                    "cost": a.cost,
                     "verified": a.verification.as_ref().map(|v| v.passed),
                     "answer_chars": a.answer.chars().count(),
                 })
@@ -72,8 +75,10 @@ impl Recorder {
             "verified": report.verified,
             "success": report.success,
             "stopped": report.stopped,
-            "session_url": report.session_url,
-            "total_credits": report.total_credits,
+            "conversation": report.conversation,
+            "total_cost": report.total_cost,
+            "total_input_tokens": report.total_input_tokens,
+            "total_output_tokens": report.total_output_tokens,
             "attempts": attempts,
         }));
     }

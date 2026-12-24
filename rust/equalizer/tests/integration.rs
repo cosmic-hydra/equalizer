@@ -1,541 +1,617 @@
 //! End-to-end tests for the harness.
 //!
-//! A real `perplexity computer exec` needs a paid plan, so these tests put a
-//! **stub** named `perplexity` first on PATH. The stub speaks the documented
-//! surface — NDJSON events on stdout, `--output-last-message` for the answer,
-//! documented exit codes — which is exactly the contract the driver codes
-//! against. That makes the loop testable in CI without spending anything, and
-//! it pins the contract: if the CLI changes shape, the driver breaks here first.
+//! A real Agent API run costs money, so these tests put a **stub** server on
+//! 127.0.0.1 and point the real binary at it with `EQUALIZER_API_URL`. The
+//! stub speaks the documented surface — POST /v1/agent with `model`,
+//! `instructions`, `input`, `tools`, `max_steps`, and responses with an
+//! `output` array of `function_call` and `message` items plus `usage` — which
+//! is exactly the contract the driver codes against. The loop, the local tool
+//! execution, the resume behaviour, and every failure class are exercised
+//! without spending anything, and the contract is pinned: if the Agent API
+//! changes shape, the driver breaks here first.
 
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
+const STUB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stub_agent_api.py");
+
+/// A scripted 200 response: a plain assistant message.
+fn msg(text: &str, n: usize) -> Value {
+    json!({
+        "id": format!("resp_{n}"),
+        "output": [{
+            "id": format!("msg_{n}"),
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }],
+        "usage": {
+            "input_tokens": 20,
+            "output_tokens": 7,
+            "cost": {"total_cost": 0.0002},
+        },
+    })
+}
+
+/// A scripted 200 response: one function call the driver must execute.
+fn call(name: &str, arguments: Value, call_id: &str, n: usize) -> Value {
+    json!({
+        "id": format!("resp_{n}"),
+        "output": [{
+            "id": format!("fc_{n}"),
+            "type": "function_call",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments.to_string(),
+            "status": "completed",
+        }],
+        "usage": {"input_tokens": 30, "output_tokens": 9, "cost": {"total_cost": 0.0003}},
+    })
+}
+
+/// A scripted refusal with an HTTP status.
+fn refusal(status: u16, error: &str) -> Value {
+    json!({"status": status, "error": error})
+}
+
 struct Sandbox {
     root: PathBuf,
+    work: PathBuf,
+    log: PathBuf,
+    server: Option<Child>,
+    url: String,
 }
 
 impl Sandbox {
-    fn new(tag: &str) -> Sandbox {
+    /// A working copy plus a stub API server running a script.
+    fn new(tag: &str, script: Vec<Value>) -> Sandbox {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!(
-            "equalizer-it-{}-{tag}-{n}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("equalizer-it-{tag}-{n}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("bin")).unwrap();
-        fs::create_dir_all(root.join("work")).unwrap();
-        let sb = Sandbox { root };
-        sb.write_stub();
-        sb
-    }
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let log = root.join("stub.log");
+        let script_path = root.join("script.json");
+        fs::write(&script_path, Value::Array(script).to_string()).unwrap();
 
-    fn bin(&self) -> PathBuf {
-        self.root.join("bin")
-    }
-    fn work(&self) -> PathBuf {
-        self.root.join("work")
-    }
-    fn stub_log(&self) -> PathBuf {
-        self.root.join("stub-args.log")
-    }
+        let ready = root.join("ready.txt");
+        let server = Command::new("python3")
+            .arg(STUB)
+            .env("STUB_LOG", &log)
+            .env("STUB_SCRIPT", &script_path)
+            .env("STUB_READY", &ready)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("python3 must be available to run the stub server");
 
-    /// A stand-in for the Perplexity CLI.
-    fn write_stub(&self) {
-        let script = r#"#!/bin/sh
-# Stub Perplexity CLI: emits the documented NDJSON events and honours
-# --output-last-message, then exits with $STUB_EXIT (default 0).
-out=""
-prev=""
-for a in "$@"; do
-  if [ "$prev" = "--output-last-message" ]; then out="$a"; fi
-  prev="$a"
-done
-printf '%s\n' "$*" >> "$STUB_LOG"
-print_event() { printf '%s\n' "$1"; }
-print_event '{"type":"session.started","thread_id":"th_1","web_url":"https://example.test/tasks/th_1"}'
-print_event '{"type":"status","detail":"working"}'
-print_event '{"type":"turn.usage","credits":0.25}'
-if [ -n "$out" ]; then printf 'stub answer\n' > "$out"; fi
-code="${STUB_EXIT:-0}"
-if [ "$code" != "0" ]; then
-  echo "Error: stub refused with code $code" >&2
-fi
-exit "$code"
-"#;
-        let path = self.bin().join("perplexity");
-        fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let port = loop {
+            if let Ok(text) = fs::read_to_string(&ready) {
+                if let Some(port) = text.trim().strip_prefix("READY ") {
+                    break port.to_string();
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "stub server never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        Sandbox {
+            root,
+            work,
+            log,
+            server: Some(server),
+            url: format!("http://127.0.0.1:{port}/v1/agent"),
         }
     }
 
-    /// Each invocation starts with the `computer exec` subcommand. A resumed
-    /// prompt contains newlines, so counting raw lines overcounts.
-    fn invocations(&self) -> Vec<String> {
-        let text = fs::read_to_string(self.stub_log()).unwrap_or_default();
+    /// Run the binary with the stub endpoint and a dummy key.
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_opt(args, true)
+    }
+
+    fn run_opt(&self, args: &[&str], with_key: bool) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_equalizer"));
+        command
+            .args(args)
+            .current_dir(&self.work)
+            .env("EQUALIZER_API_URL", &self.url)
+            .env_remove("PERPLEXITY_API_KEY");
+        if with_key {
+            command.env("EQUALIZER_API_KEY", "pplx-stub-key");
+        } else {
+            command.env_remove("EQUALIZER_API_KEY");
+        }
+        command.output().expect("equalizer binary must run")
+    }
+
+    /// Every request body the stub received, in order.
+    fn requests(&self) -> Vec<Value> {
+        let text = fs::read_to_string(&self.log).unwrap_or_default();
         text.lines()
-            .filter(|l| l.starts_with("computer exec"))
-            .map(str::to_string)
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        let path_var = format!(
-            "{}:{}",
-            self.bin().display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let out = Command::new(env!("CARGO_BIN_EXE_equalizer"))
-            .args(args)
-            .current_dir(self.work())
-            .env("PATH", path_var)
-            .env("STUB_LOG", self.stub_log())
-            .env("STUB_EXIT", "0")
-            .output()
-            .expect("run equalizer");
-        Output {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-        }
-    }
-
-    fn run_with_exit(&self, args: &[&str], exit: &str) -> Output {
-        let path_var = format!(
-            "{}:{}",
-            self.bin().display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let out = Command::new(env!("CARGO_BIN_EXE_equalizer"))
-            .args(args)
-            .current_dir(self.work())
-            .env("PATH", path_var)
-            .env("STUB_LOG", self.stub_log())
-            .env("STUB_EXIT", exit)
-            .output()
-            .expect("run equalizer");
-        Output {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-        }
+    /// The `input` array of the n-th request (0-based).
+    fn input_of(&self, n: usize) -> Vec<Value> {
+        self.requests()[n]["input"].as_array().cloned().unwrap_or_default()
     }
 }
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        if let Some(mut child) = self.server.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
 
-struct Output {
-    code: i32,
-    stdout: String,
-    stderr: String,
+fn read_report(path: &Path) -> Value {
+    let text = fs::read_to_string(path).unwrap();
+    serde_json::from_str(&text).unwrap()
 }
 
-fn read_report(path: &Path) -> serde_json::Value {
-    let text = fs::read_to_string(path).expect("report file written by --out");
-    serde_json::from_str(&text).expect("report is json")
+fn report_path(sb: &Sandbox) -> PathBuf {
+    sb.work.join("report.json")
 }
-
-#[test]
-fn runs_a_task_and_records_the_session() {
-    let sb = Sandbox::new("happy");
-    let out = sb.run(&["run", "-p", "add a docstring", "--json"]);
-    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
-
-    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("json report");
-    assert_eq!(report["success"], true);
-    assert_eq!(report["verified"], false, "no --test means nothing was verified");
-    assert_eq!(
-        report["session_url"], "https://example.test/tasks/th_1",
-        "session url must be lifted out of the NDJSON"
-    );
-    assert!((report["total_credits"].as_f64().unwrap() - 0.25).abs() < 1e-9);
-
-    // The run log is the audit trail.
-    let log = sb.work().join(".equalizer/run.jsonl");
-    let text = fs::read_to_string(&log).expect("run.jsonl");
-    assert!(text.contains("\"kind\":\"report\""), "{text}");
-    assert!(text.contains("th_1"), "{text}");
-}
-
-#[test]
-fn passes_when_the_verification_command_passes() {
-    let sb = Sandbox::new("green");
-    let report_path = sb.root.join("report.json");
-    let out = sb.run(&[
-        "run",
-        "-p",
-        "fix the build",
-        "--test",
-        "true",
-        "--out",
-        report_path.to_str().unwrap(),
-    ]);
-    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
-    let report = read_report(&report_path);
-    assert_eq!(report["verified"], true);
-    assert_eq!(report["attempts_used"], 1);
-}
-
-#[test]
-fn resumes_the_same_session_with_the_failure_until_it_passes() {
-    let sb = Sandbox::new("loop");
-    // Fails on the first call, passes on the second.
-    let check = sb.work().join("check.sh");
-    fs::write(
-        &check,
-        "#!/bin/sh\n\
-         if [ -f \"$PWD/.passed\" ]; then exit 0; fi\n\
-         touch \"$PWD/.passed\"\n\
-         echo 'error[E0308]: mismatched types in src/main.rs' >&2\n\
-         exit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&check, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let report_path = sb.root.join("loop-report.json");
-    let out = sb.run(&[
-        "run",
-        "-p",
-        "make it compile",
-        "--test",
-        "./check.sh",
-        "--attempts",
-        "3",
-        "--out",
-        report_path.to_str().unwrap(),
-    ]);
-    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
-
-    let report = read_report(&report_path);
-    assert_eq!(report["attempts_used"], 2, "one red run, then one green run");
-    assert_eq!(report["verified"], true);
-    let attempts = report["attempts"].as_array().unwrap();
-    assert_eq!(attempts[0]["verification"]["passed"], false);
-    assert_eq!(attempts[1]["verification"]["passed"], true);
-
-    // The second run must be a resume of the first session, and must carry the
-    // compiler error as its prompt rather than the original one.
-    let lines = sb.invocations();
-    assert_eq!(lines.len(), 2, "expected exactly two CLI invocations:\n{lines:?}");
-    assert!(
-        !lines[0].contains("--resume"),
-        "first run starts a session: {}",
-        lines[0]
-    );
-    assert!(
-        lines[1].contains("--resume https://example.test/tasks/th_1"),
-        "second run must continue the session: {}",
-        lines[1]
-    );
-    // The feedback prompt is multi-line, so it continues past the invocation's
-    // first physical line: check the whole log.
-    let whole_log = fs::read_to_string(sb.stub_log()).unwrap();
-    assert!(
-        whole_log.contains("mismatched types"),
-        "the failure text must reach the model:\n{whole_log}"
-    );
-    assert!(
-        whole_log.contains("The verification command failed (exit 1)"),
-        "the resume must explain what went wrong:\n{whole_log}"
-    );
-    assert!(
-        lines[0].contains("--on-interaction deny") && lines[1].contains("--on-interaction deny"),
-        "headless runs must not block on approvals"
-    );
-}
-
-#[test]
-fn gives_up_after_the_attempt_budget_and_reports_why() {
-    let sb = Sandbox::new("exhausted");
-    let report_path = sb.root.join("red-report.json");
-    let out = sb.run(&[
-        "run",
-        "-p",
-        "impossible",
-        "--test",
-        "echo still broken >&2; exit 1",
-        "--attempts",
-        "2",
-        "--out",
-        report_path.to_str().unwrap(),
-    ]);
-    assert_eq!(out.code, 1, "verification failed, so the harness must not claim success");
-    let report = read_report(&report_path);
-    assert_eq!(report["success"], false);
-    assert_eq!(report["verified"], false);
-    assert_eq!(report["attempts_used"], 2);
-    assert_eq!(sb.invocations().len(), 2, "must stop at --attempts");
-}
-
-#[test]
-fn plan_gated_account_stops_immediately_with_a_remedy() {
-    let sb = Sandbox::new("no-plan");
-    // Exit 6 is the documented "not enabled for this account".
-    let out = sb.run_with_exit(&["run", "-p", "anything", "--attempts", "5", "--json"], "6");
-    assert_eq!(out.code, 3, "a CLI-side stop is its own exit class");
-
-    let report: serde_json::Value = serde_json::from_str(&out.stdout).expect("json report");
-    assert_eq!(report["stopped"], "NotEnabled");
-    assert_eq!(report["success"], false);
-    let remedy = report["remedy"].as_str().unwrap();
-    assert!(remedy.contains("paid"), "{remedy}");
-
-    // Retrying a plan problem burns nothing but time, so it must not retry.
-    assert_eq!(sb.invocations().len(), 1, "must not retry a non-retryable stop");
-}
-
-#[test]
-fn credit_exhaustion_is_not_retried_either() {
-    let sb = Sandbox::new("credits");
-    let out = sb.run_with_exit(&["run", "-p", "big job", "--json"], "9");
-    assert_eq!(out.code, 3);
-    let report: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
-    assert_eq!(report["stopped"], "OutOfCredits");
-    assert_eq!(sb.invocations().len(), 1);
-}
-
-#[test]
-fn refuses_to_run_in_the_home_folder() {
-    let sb = Sandbox::new("home");
-    let home = std::env::var("HOME").unwrap();
-    let out = sb.run(&["run", "-p", "x", "--dir", &home]);
-    assert_eq!(out.code, 2, "must refuse before spending anything");
-    assert!(
-        out.stderr.contains("home folder"),
-        "stderr={}",
-        out.stderr
-    );
-    assert!(!sb.stub_log().exists(), "the CLI must never be invoked");
-}
-
-#[test]
-fn flags_are_forwarded_to_the_cli() {
-    let sb = Sandbox::new("flags");
-    let out = sb.run(&[
-        "run",
-        "-p",
-        "do the thing",
-        "--model",
-        "pplx_asi_deepseek_v4_1_flash_1214",
-        "--effort",
-        "high",
-        "--timeout",
-        "20m",
-    ]);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    let joined = sb.invocations().join("\n");
-    let log = joined.as_str();
-    assert!(log.contains("--model pplx_asi_deepseek_v4_1_flash_1214"), "{log}");
-    assert!(log.contains("--effort high"), "{log}");
-    assert!(log.contains("--timeout 20m"), "{log}");
-    assert!(log.contains("do the thing"), "{log}");
-}
-
-#[test]
-fn events_file_is_rewritten_as_plain_ndjson() {
-    let sb = Sandbox::new("events");
-    let events_path = sb.root.join("merged.ndjson");
-    let out = sb.run(&[
-        "run",
-        "-p",
-        "collect events",
-        "--events",
-        events_path.to_str().unwrap(),
-    ]);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    let text = fs::read_to_string(&events_path).unwrap();
-    let count = text.lines().filter(|l| !l.trim().is_empty()).count();
-    assert_eq!(count, 3, "all three stub events survive:\n{text}");
-    for line in text.lines() {
-        serde_json::from_str::<serde_json::Value>(line).expect("each line is json");
-    }
-}
-
-#[test]
-fn doctor_explains_an_account_without_computer_access() {
-    let sb = Sandbox::new("doctor");
-    // A stub whose `computer status` reports the plan gate.
-    fs::write(
-        sb.bin().join("perplexity"),
-        "#!/bin/sh\n\
-         case \"$1\" in\n\
-           --version) echo '2026.12.23.1797984783+5211dfa'; exit 0 ;;\n\
-           computer) echo 'Computer access: not available — requires a paid plan'; exit 0 ;;\n\
-         esac\n\
-         exit 0\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(sb.bin().join("perplexity"), fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let out = sb.run(&["doctor"]);
-    assert_eq!(out.code, 3, "doctor must fail loudly when runs cannot start");
-    assert!(out.stdout.contains("NOT ENABLED"), "{}", out.stdout);
-    assert!(out.stdout.contains("paid"), "{}", out.stdout);
-}
-
-#[test]
-fn usage_and_version_do_not_touch_the_cli() {
-    let sb = Sandbox::new("meta");
-    assert_eq!(sb.run(&["help"]).code, 0);
-    assert_eq!(sb.run(&["--version"]).code, 0);
-    assert_eq!(sb.run(&["nonsense"]).code, 2);
-    assert!(!sb.stub_log().exists());
-}
-
-// ---- the extension pack ----
 
 fn init_pack(sb: &Sandbox) {
     let out = sb.run(&["init"]);
-    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
+    assert!(
+        out.status.success(),
+        "init must succeed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn runs_a_task_executes_tool_calls_and_verifies() {
+    let sb = Sandbox::new(
+        "tool-loop",
+        vec![
+            call("bash", json!({"command": "echo hello > made.txt"}), "call_1", 1),
+            msg("created made.txt", 2),
+        ],
+    );
+    let out = sb.run(&[
+        "run",
+        "-p",
+        "create made.txt",
+        "--test",
+        "test -f made.txt",
+        "--out",
+        "report.json",
+    ]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "exit {}, output:\n{text}", out.status.code().unwrap_or(-1));
+
+    // The tool ran locally in the working copy.
+    assert!(sb.work.join("made.txt").is_file());
+    assert_eq!(fs::read_to_string(sb.work.join("made.txt")).unwrap().trim(), "hello");
+
+    // Two API requests: the call, then the continuation with its output.
+    let requests = sb.requests();
+    assert_eq!(requests.len(), 2, "expected a call step and an answer step");
+    let continuation = sb.input_of(1);
+    let kinds: Vec<&str> = continuation
+        .iter()
+        .map(|i| i["type"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(kinds, vec!["message", "function_call", "function_call_output"]);
+    assert_eq!(continuation[1]["name"], "bash");
+    assert_eq!(continuation[1]["call_id"], "call_1");
+    let output = serde_json::from_str::<Value>(continuation[2]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output["ok"], true, "the bash result is the tool's JSON: {output}");
+
+    // The request carried the documented shape.
+    assert_eq!(requests[0]["max_steps"], 40);
+    assert_eq!(requests[0]["model"], "openai/gpt-6.2-sol");
+    assert!(requests[0]["instructions"].as_str().unwrap().contains("Never edit a test"));
+    let names: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["bash", "read_file", "write_file", "edit_file"]);
+
+    let report = read_report(&report_path(&sb));
+    assert_eq!(report["verified"], true);
+    assert_eq!(report["success"], true);
+    assert_eq!(report["attempts_used"], 1);
+    assert_eq!(report["attempts"][0]["steps"], 2);
+    assert_eq!(report["attempts"][0]["tool_calls"], 1);
+    assert!(report["conversation"].is_string());
+}
+
+#[test]
+fn no_test_means_finished_but_not_verified() {
+    let sb = Sandbox::new("no-test", vec![msg("all done", 1)]);
+    let out = sb.run(&["run", "-p", "do the thing", "--out", "report.json"]);
+    assert!(out.status.success());
+    let report = read_report(&report_path(&sb));
+    assert_eq!(report["success"], true);
+    assert_eq!(report["verified"], false);
+    assert_eq!(report["stopped"], "Finished");
+}
+
+#[test]
+fn a_red_verification_resumes_the_same_conversation_until_green() {
+    let sb = Sandbox::new(
+        "resume",
+        vec![
+            msg("I considered it", 1),
+            call("bash", json!({"command": "touch flag.txt"}), "call_2", 2),
+            msg("created the flag file", 3),
+        ],
+    );
+    let out = sb.run(&[
+        "run",
+        "-p",
+        "create flag.txt",
+        "--test",
+        "sh -c 'if [ ! -f flag.txt ]; then echo \"error: flag.txt is missing\" >&2; exit 1; fi'",
+        "--attempts",
+        "3",
+        "--out",
+        "report.json",
+    ]);
+    assert!(out.status.success());
+    let report = read_report(&report_path(&sb));
+    assert_eq!(report["attempts_used"], 2, "first attempt red, second green");
+    assert_eq!(report["verified"], true);
+
+    // Three API requests: attempt 1's answer, attempt 2's call, its answer.
+    assert_eq!(sb.requests().len(), 3);
+
+    // The follow-up is a new user message in the same conversation, and the
+    // model still sees its own prior answer.
+    let attempt2 = sb.input_of(1);
+    let has_prior = attempt2
+        .iter()
+        .any(|i| i["content"].is_array() && i["content"][0]["text"] == "I considered it");
+    assert!(has_prior, "attempt 2 must continue attempt 1's conversation");
+    let user = attempt2.last().unwrap();
+    assert_eq!(user["type"], "message");
+    let message = user["content"].as_str().unwrap();
+    assert!(message.contains("The verification command failed"), "{message}");
+    assert!(message.contains("error: flag.txt is missing"), "{message}");
+    assert!(message.contains("First error"), "{message}");
+}
+
+#[test]
+fn the_attempt_budget_is_reported_when_exhausted() {
+    let sb = Sandbox::new("budget", vec![msg("nothing yet", 1), msg("still nothing", 2)]);
+    let out = sb.run(&[
+        "run",
+        "-p",
+        "do it",
+        "--test",
+        "false",
+        "--attempts",
+        "2",
+        "--out",
+        "report.json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let report = read_report(&report_path(&sb));
+    assert_eq!(report["attempts_used"], 2);
+    assert_eq!(report["verified"], false);
+    assert_eq!(report["success"], false);
+    assert!(report["remedy"].as_str().unwrap().contains("still failing"));
+}
+
+#[test]
+fn api_refusals_are_named_with_remedies() {
+    for (status, stopped, remedy) in [
+        (401u16, "SignedOut", "PERPLEXITY_API_KEY"),
+        (402, "OutOfCredits", "account/api"),
+        (429, "RateLimited", "rate limited"),
+        (500, "Unavailable", "unreachable"),
+    ] {
+        let sb = Sandbox::new("refusal", vec![refusal(status, "stub refusal")]);
+        let out = sb.run(&["run", "-p", "x", "--out", "report.json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "status {status} must exit 3, not retry"
+        );
+        let report = read_report(&report_path(&sb));
+        assert_eq!(report["stopped"], stopped, "status {status}");
+        assert_eq!(report["attempts_used"], 1, "a refusal is never retried");
+        assert!(report["remedy"].as_str().unwrap().contains(remedy));
+        assert_eq!(sb.requests().len(), 1, "a refusal is never retried");
+    }
+}
+
+#[test]
+fn a_missing_key_is_signed_out_before_anything_is_sent() {
+    let sb = Sandbox::new("no-key", vec![msg("never reached", 1)]);
+    let out = sb.run_opt(&["run", "-p", "x", "--out", "report.json"], false);
+    assert_eq!(out.status.code(), Some(3));
+    let report = read_report(&report_path(&sb));
+    assert_eq!(report["stopped"], "SignedOut");
+    assert!(report["remedy"].as_str().unwrap().contains("perplexity.ai/account/api"));
+    assert!(sb.requests().is_empty(), "no request may leave without a key");
+}
+
+#[test]
+fn the_local_step_bound_stops_a_runaway_loop() {
+    // The stub never answers, only calls. The driver must stop on its own.
+    let script: Vec<Value> = (1..=10)
+        .map(|n| call("bash", json!({"command": "true"}), &format!("call_{n}"), n))
+        .collect();
+    let sb = Sandbox::new("runaway", script);
+    let out = sb.run(&[
+        "run",
+        "-p",
+        "loop forever",
+        "--test",
+        "false",
+        "--max-steps",
+        "2",
+        "--out",
+        "report.json",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let report = read_report(&report_path(&sb));
+    assert_eq!(report["stopped"], "StepBudget");
+    assert!(report["remedy"].as_str().unwrap().contains("--max-steps"));
+    // The local bound is max_steps plus the answer-turn margin.
+    assert_eq!(sb.requests().len(), 4, "2 steps + margin of 2");
+}
+
+#[test]
+fn the_pack_skill_loads_into_the_system_prompt() {
+    let sb = Sandbox::new("skill", vec![msg("ok", 1)]);
+    init_pack(&sb);
+    let out = sb.run(&["run", "-p", "x", "--out", "report.json"]);
+    assert!(out.status.success());
+    let instructions = sb.requests()[0]["instructions"].as_str().unwrap().to_string();
+    assert!(instructions.contains("Equalizer SWE task loop"), "{instructions}");
+    assert!(instructions.contains("## Skill: equalizer-swe"), "{instructions}");
+    // The pack's AGENTS.md rules ride along.
+    assert!(instructions.contains("the Perplexity Agent API"), "{instructions}");
+}
+
+#[test]
+fn without_the_pack_no_skill_is_loaded() {
+    let sb = Sandbox::new("no-skill", vec![msg("ok", 1)]);
+    let out = sb.run(&["run", "-p", "x"]);
+    assert!(out.status.success());
+    let instructions = sb.requests()[0]["instructions"].as_str().unwrap().to_string();
+    assert!(instructions.contains("Never edit a test"), "the discipline always applies");
+    assert!(!instructions.contains("## Skill:"), "{instructions}");
+}
+
+#[test]
+fn an_explicit_skill_wins_over_the_default() {
+    let sb = Sandbox::new("explicit-skill", vec![msg("ok", 1)]);
+    init_pack(&sb);
+    let out = sb.run(&["run", "-p", "x", "--skill", "equalizer-verify"]);
+    assert!(out.status.success());
+    let instructions = sb.requests()[0]["instructions"].as_str().unwrap().to_string();
+    assert!(instructions.contains("## Skill: equalizer-verify"), "{instructions}");
+    assert!(!instructions.contains("## Skill: equalizer-swe"), "{instructions}");
+}
+
+#[test]
+fn a_saved_conversation_can_be_resumed_across_runs() {
+    let sb = Sandbox::new(
+        "resume-file",
+        vec![
+            call("bash", json!({"command": "echo hi > a.txt"}), "call_1", 1),
+            msg("first run done", 2),
+            msg("second run done", 3),
+        ],
+    );
+    let out = sb.run(&["run", "-p", "create a.txt", "--test", "test -f a.txt", "--out", "one.json"]);
+    assert!(out.status.success());
+    let first = read_report(&sb.work.join("one.json"));
+    let conversation = sb.work.join(first["conversation"].as_str().unwrap());
+    assert!(conversation.is_file(), "conversation.json must exist: {}", conversation.display());
+    let conversation = conversation.display().to_string();
+
+    let out2 = sb.run(&[
+        "run",
+        "-p",
+        "now continue",
+        "--resume",
+        &conversation,
+        "--out",
+        "two.json",
+    ]);
+    assert!(out2.status.success());
+    // The resumed request starts from the stored conversation, not from zero.
+    let input = sb.input_of(2);
+    assert!(input.len() >= 4, "stored items plus the new message: {input:?}");
+    let has_new = input
+        .iter()
+        .any(|i| i["type"] == "message" && i["content"] == "now continue");
+    assert!(has_new, "the new prompt must be in the conversation: {input:?}");
+    let has_prior = input
+        .iter()
+        .any(|i| i["type"] == "message" && i["content"][0]["text"] == "first run done");
+    assert!(has_prior, "the prior answer must be replayed: {input:?}");
+}
+
+#[test]
+fn resuming_an_unknown_run_is_a_usage_error() {
+    let sb = Sandbox::new("resume-missing", vec![msg("ok", 1)]);
+    let out = sb.run(&["run", "-p", "x", "--resume", "no-such-run"]);
+    assert_eq!(out.status.code(), Some(2));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("cannot resume"), "{text}");
+    assert!(sb.requests().is_empty());
+}
+
+#[test]
+fn a_bad_timeout_is_rejected_before_anything_is_spent() {
+    let sb = Sandbox::new("bad-timeout", vec![msg("ok", 1)]);
+    let out = sb.run(&["run", "-p", "x", "--timeout", "1w"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(sb.requests().is_empty());
+}
+
+#[test]
+fn the_events_file_is_written_as_ndjson() {
+    let sb = Sandbox::new(
+        "events",
+        vec![
+            call("bash", json!({"command": "true"}), "call_1", 1),
+            msg("ok", 2),
+        ],
+    );
+    let out = sb.run(&["run", "-p", "x", "--events", "events.ndjson"]);
+    assert!(out.status.success());
+    let text = fs::read_to_string(sb.work.join("events.ndjson")).unwrap();
+    let events: Vec<Value> = text
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .expect("every line is one JSON object");
+    assert_eq!(events[0]["type"], "step");
+    assert_eq!(events[0]["tool_calls"][0]["name"], "bash");
+    assert_eq!(events.last().unwrap()["type"], "turn.usage");
+}
+
+#[test]
+fn run_records_land_in_run_jsonl() {
+    let sb = Sandbox::new("records", vec![msg("done", 1)]);
+    let out = sb.run(&["run", "-p", "do it", "--test", "true"]);
+    assert!(out.status.success());
+    let text = fs::read_to_string(sb.work.join(".equalizer").join("run.jsonl")).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(lines.iter().any(|l| l["kind"] == "report"));
+    assert!(lines.iter().any(|l| l["kind"] == "events"));
+    let report = lines.iter().find(|l| l["kind"] == "report").unwrap();
+    assert_eq!(report["verified"], true);
+    assert!(report["conversation"].is_string());
+    assert!(report["total_cost"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn home_is_refused_before_anything_runs() {
+    let sb = Sandbox::new("home", vec![msg("never", 1)]);
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let out = Command::new(env!("CARGO_BIN_EXE_equalizer"))
+        .args(["run", "-p", "x", "--dir", &home])
+        .env("EQUALIZER_API_URL", &sb.url)
+        .env("EQUALIZER_API_KEY", "k")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(sb.requests().is_empty());
+}
+
+#[test]
+fn doctor_reports_the_pack_the_key_and_the_endpoint() {
+    let sb = Sandbox::new("doctor-ok", vec![msg("ok", 1)]);
+    init_pack(&sb);
+    let out = sb.run(&["doctor"]);
+    assert!(out.status.success(), "doctor must be ready: {}", String::from_utf8_lossy(&out.stdout));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("pack      installed"), "{text}");
+    assert!(text.contains("key       set"), "{text}");
+    assert!(text.contains("endpoint  reachable"), "{text}");
+    assert!(text.contains("ready to run"), "{text}");
+}
+
+#[test]
+fn doctor_names_a_missing_key() {
+    let sb = Sandbox::new("doctor-key", vec![msg("ok", 1)]);
+    let out = sb.run_opt(&["doctor"], false);
+    assert_eq!(out.status.code(), Some(3));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("key       NOT SET"), "{text}");
+    assert!(text.contains("perplexity.ai/account/api"), "{text}");
 }
 
 #[test]
 fn init_installs_the_pack_and_says_where() {
-    let sb = Sandbox::new("init");
+    let sb = Sandbox::new("init", vec![msg("ok", 1)]);
     let out = sb.run(&["init"]);
-    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
-    assert!(out.stdout.contains("Equalizer pack installed"), "{}", out.stdout);
-
-    let swe = sb.work().join(".agents/skills/equalizer-swe/SKILL.md");
-    let verify = sb.work().join(".agents/skills/equalizer-verify/SKILL.md");
-    assert!(swe.is_file() && verify.is_file());
-    let text = fs::read_to_string(&swe).unwrap();
-    assert!(text.starts_with("---\n"), "frontmatter the CLI reads must be intact");
-    assert!(text.contains("name: equalizer-swe"));
-    assert!(sb.work().join("AGENTS.md").is_file());
-
-    // A second install must refuse rather than clobber a repo's edits.
-    let again = sb.run(&["init"]);
-    assert_eq!(again.code, 2);
-    assert!(again.stderr.contains("--force"), "{}", again.stderr);
-    assert_eq!(sb.run(&["init", "--force"]).code, 0);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("skill    "), "{text}");
+    assert!(text.contains("AGENTS.md"), "{text}");
+    assert!(sb.work.join(".agents/skills/equalizer-swe/SKILL.md").is_file());
+    assert!(sb.work.join(".agents/skills/equalizer-verify/SKILL.md").is_file());
+    // The installed skills and rules are exactly the embedded pack's.
+    let pack_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pack");
+    for name in ["equalizer-swe", "equalizer-verify"] {
+        let installed = fs::read_to_string(
+            sb.work.join(".agents/skills").join(name).join("SKILL.md"),
+        )
+        .unwrap();
+        let packed =
+            fs::read_to_string(pack_root.join("skills").join(name).join("SKILL.md")).unwrap();
+        assert_eq!(installed, packed, "skill {name} must be byte-identical to the pack");
+    }
 }
 
 #[test]
 fn init_merges_into_an_existing_agents_file() {
-    let sb = Sandbox::new("merge");
-    fs::write(sb.work().join("AGENTS.md"), "# House rules\n\nReview kindly.\n").unwrap();
+    let sb = Sandbox::new("init-merge", vec![msg("ok", 1)]);
+    fs::write(sb.work.join("AGENTS.md"), "# House rules\n\nBe kind.\n").unwrap();
     let out = sb.run(&["init"]);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    let text = fs::read_to_string(sb.work().join("AGENTS.md")).unwrap();
-    assert!(text.contains("House rules"), "human rules must survive init");
-    assert!(text.contains("Equalizer"));
-    // Idempotent: force-install replaces the marked section, nothing grows.
-    sb.run(&["init", "--force"]);
-    let again = fs::read_to_string(sb.work().join("AGENTS.md")).unwrap();
-    assert_eq!(text, again);
+    assert!(out.status.success());
+    let text = fs::read_to_string(sb.work.join("AGENTS.md")).unwrap();
+    assert!(text.contains("Be kind."), "human rules survive: {text}");
+    assert!(text.contains("equalizer:begin"), "{text}");
+    // A second init replaces the section and keeps the human rules.
+    fs::write(sb.work.join("AGENTS.md"), "# House rules\n\nBe kind. Be bold.\n").unwrap();
+    let out2 = sb.run(&["init", "--force"]);
+    assert!(out2.status.success());
+    let text2 = fs::read_to_string(sb.work.join("AGENTS.md")).unwrap();
+    assert!(text2.contains("Be bold."));
+    assert_eq!(text2.matches("equalizer:begin").count(), 1, "no duplicate sections");
 }
 
 #[test]
-fn run_loads_the_pack_skill_on_the_first_message_only() {
-    let sb = Sandbox::new("skill");
-    init_pack(&sb);
-
-    // check.sh fails once, then passes: forces exactly one resume.
-    let check = sb.work().join("check.sh");
-    fs::write(
-        &check,
-        "#!/bin/sh\n\
-         if [ -f \"$PWD/.passed\" ]; then exit 0; fi\n\
-         touch \"$PWD/.passed\"\n\
-         echo 'error[E0308]: mismatched types' >&2\n\
-         exit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&check, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let out = sb.run(&[
-        "run",
-        "-p",
-        "make it compile",
-        "--test",
-        "./check.sh",
-        "--attempts",
-        "3",
-    ]);
-    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
-
-    let calls = sb.invocations();
-    assert_eq!(calls.len(), 2);
-    assert!(
-        calls[0].contains("--skill equalizer-swe"),
-        "the first message must carry the task-loop skill: {}",
-        calls[0]
-    );
-    assert!(
-        !calls[1].contains("--skill"),
-        "a resumed session already has the skill loaded: {}",
-        calls[1]
-    );
-    assert!(calls[1].contains("--resume"), "{}", calls[1]);
-
-    // The failure feedback must lead with the cause.
-    let whole_log = fs::read_to_string(sb.stub_log()).unwrap();
-    assert!(
-        whole_log.contains("First error: error[E0308]: mismatched types"),
-        "feedback must surface the first error before the log:\n{whole_log}"
-    );
+fn second_init_is_refused_until_forced() {
+    let sb = Sandbox::new("init-twice", vec![msg("ok", 1)]);
+    assert!(sb.run(&["init"]).status.success());
+    let out = sb.run(&["init"]);
+    assert_eq!(out.status.code(), Some(2));
+    let forced = sb.run(&["init", "--force"]);
+    assert!(forced.status.success());
 }
 
 #[test]
-fn run_without_the_pack_passes_no_skill() {
-    let sb = Sandbox::new("noskill");
-    let out = sb.run(&["run", "-p", "plain task"]);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    let calls = sb.invocations();
-    assert_eq!(calls.len(), 1);
-    assert!(
-        !calls[0].contains("--skill"),
-        "the CLI would reject a skill that is not installed: {}",
-        calls[0]
-    );
-}
-
-#[test]
-fn explicit_skill_flag_wins() {
-    let sb = Sandbox::new("explicit");
-    init_pack(&sb);
-    let out = sb.run(&["run", "-p", "task", "--skill", "user:release-notes"]);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    assert!(
-        sb.invocations()[0].contains("--skill user:release-notes"),
-        "{}",
-        sb.invocations()[0]
-    );
-}
-
-#[test]
-fn doctor_reports_the_pack_before_anything_can_stop_it() {
-    let sb = Sandbox::new("doctor-pack");
-    let before = sb.run(&["doctor"]);
-    assert!(before.stdout.contains("pack       not installed"), "{}", before.stdout);
-
-    init_pack(&sb);
-    let after = sb.run(&["doctor"]);
-    // The default stub reports Computer as enabled, so doctor completes.
-    // The point under test: the pack line is present in both reports, first,
-    // no matter what the remote side says.
-    assert_eq!(after.code, 0, "{}", after.stdout);
-    assert!(after.stdout.contains("pack       installed"), "{}", after.stdout);
+fn usage_and_version_do_not_touch_the_api() {
+    let sb = Sandbox::new("usage", vec![msg("ok", 1)]);
+    let out = sb.run(&["help"]);
+    assert!(out.status.success());
+    let version = sb.run(&["--version"]);
+    assert!(version.status.success());
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("equalizer "));
+    assert!(sb.requests().is_empty(), "no run may leave");
 }

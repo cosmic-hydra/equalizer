@@ -1,8 +1,8 @@
 <!-- equalizer:begin -->
 ## Equalizer
 
-This repository is worked with the Equalizer harness, which runs sessions
-through the Perplexity CLI and verifies every task with a real command.
+This repository is worked with the Equalizer harness, which runs tasks
+through the Perplexity Agent API and verifies every task with a real command.
 
 - Before claiming any work done, run the repository's check yourself and quote
   its output. An unverifiable claim is a failure.

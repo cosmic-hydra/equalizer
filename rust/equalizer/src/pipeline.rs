@@ -1,16 +1,19 @@
 //! The run-verify-resume loop.
 //!
-//! `perplexity computer exec` runs a task and stops. It has no idea whether the
-//! work it did compiles, passes tests, or is even in the right repo. Equalizer
-//! adds exactly that: give it a command that decides pass/fail, and it will
-//! re-enter the same session with the failure text until the command is green
-//! or the attempt budget runs out.
+//! The Agent API runs a turn and stops. It has no idea whether the work it
+//! did compiles, passes tests, or is even in the right repo. Equalizer adds
+//! exactly that: give it a command that decides pass/fail, and it re-enters
+//! the same conversation with the failure text — first error first — until
+//! the command is green or the attempt budget runs out.
 
-use crate::pack;
-use crate::perplexity::{self, ExecRequest, ExecResult};
+use crate::agent::{self, Turn};
+use crate::prompt;
+use crate::tools;
 use serde::Serialize;
+use serde_json::Value;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Verification {
@@ -28,43 +31,47 @@ pub struct Settings<'a> {
     pub attempts: usize,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
+    /// Bound on tool-calling rounds per attempt.
+    pub max_steps: usize,
+    /// Wall clock per attempt, e.g. "20m".
     pub timeout: Option<&'a str>,
-    /// Resume an existing session instead of starting a new one.
+    /// Continue a previous run: its stamp, or a path to a conversation.json.
     pub resume: Option<&'a str>,
-    pub interactive: bool,
+    pub skills: Vec<String>,
     pub max_verify_output: usize,
-    /// Skill loaded on the session's first message, if any.
-    pub skill: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Attempt {
     pub index: usize,
     pub stopped: String,
     pub ok: bool,
     pub answer: String,
-    pub session_url: Option<String>,
-    pub credits: Option<f64>,
+    pub steps: usize,
+    pub tool_calls: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost: f64,
     pub seconds: f64,
     pub verification: Option<Verification>,
-    pub event_count: usize,
-    pub command: String,
-    /// Machine-readable reason from the CLI's `error` event, when present.
-    pub code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Report {
+    pub run: String,
     pub prompt: String,
     pub test: Option<String>,
     pub attempts_used: usize,
     pub verified: bool,
     /// True only when a verification command ran and passed. A run with no
-    /// `--test` reports `verified: false` — the harness did not check the work,
-    /// and it should not pretend otherwise.
+    /// `--test` reports `verified: false` — the harness did not check the
+    /// work, and it should not pretend otherwise.
     pub success: bool,
-    pub session_url: Option<String>,
-    pub total_credits: f64,
+    /// Where the conversation lives, so a human or a follow-up can resume it.
+    pub conversation: Option<String>,
+    pub total_cost: f64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
     pub attempts: Vec<Attempt>,
     pub stopped: String,
     pub remedy: String,
@@ -72,7 +79,7 @@ pub struct Report {
 
 pub struct Outcome {
     pub report: Report,
-    pub events: Vec<serde_json::Value>,
+    pub events: Vec<Value>,
     pub workdir: std::path::PathBuf,
 }
 
@@ -93,7 +100,7 @@ pub fn verify(command: &str, cwd: &Path, limit: usize) -> Verification {
                 command: command.to_string(),
                 passed: out.status.success(),
                 exit_code: out.status.code().unwrap_or(-1),
-                output: tail(&text, limit),
+                output: tail_chars(&text, limit),
             }
         }
         Err(e) => Verification {
@@ -106,7 +113,7 @@ pub fn verify(command: &str, cwd: &Path, limit: usize) -> Verification {
 }
 
 /// Keep the end of a long log: build tools put the error there.
-fn tail(text: &str, limit: usize) -> String {
+pub fn tail_chars(text: &str, limit: usize) -> String {
     let trimmed = text.trim_end();
     if trimmed.chars().count() <= limit {
         return trimmed.to_string();
@@ -122,10 +129,47 @@ fn tail(text: &str, limit: usize) -> String {
     format!("…(truncated)\n{cut}")
 }
 
+/// Parse a duration like "90s", "20m", or "1h30m".
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let mut total = 0u64;
+    let mut number = String::new();
+    let mut saw_unit = false;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            number.push(ch);
+            continue;
+        }
+        let value: u64 = number
+            .parse()
+            .map_err(|_| format!("cannot read a duration in `{text}`"))?;
+        number.clear();
+        let seconds = match ch {
+            's' => value,
+            'm' => value * 60,
+            'h' => value * 3600,
+            other => return Err(format!("unknown unit `{other}` in `{text}`")),
+        };
+        total = total.saturating_add(seconds);
+        saw_unit = true;
+    }
+    if !number.is_empty() {
+        // A bare number counts as seconds.
+        let value: u64 = number
+            .parse()
+            .map_err(|_| format!("cannot read a duration in `{text}`"))?;
+        total = total.saturating_add(value);
+        saw_unit = true;
+    }
+    if !saw_unit {
+        return Err(format!("cannot read a duration in `{text}`"));
+    }
+    Ok(Duration::from_secs(total))
+}
+
 fn feedback(v: &Verification) -> String {
     // Lead with the cause: the model's job starts at the first error, and the
     // rest of the log is mostly fallout.
-    let first = pack::first_error_line(&v.output)
+    let first = crate::pack::first_error_line(&v.output)
         .map(|l| format!("First error: {}\n\n", l.trim()))
         .unwrap_or_default();
     format!(
@@ -139,150 +183,192 @@ fn feedback(v: &Verification) -> String {
     )
 }
 
+/// Where a run's scratch lives: `.equalizer/runs/<stamp>/`.
+pub fn run_dir(root: &Path, stamp: &str) -> std::path::PathBuf {
+    let dir = root
+        .join(".equalizer")
+        .join("runs")
+        .join(stamp);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Load a conversation to resume: a path, or a previous run's stamp.
+fn load_conversation(workdir: &Path, resume: &str) -> Result<Vec<Value>, String> {
+    let direct = Path::new(resume);
+    let path = if direct.is_file() {
+        direct.to_path_buf()
+    } else {
+        let candidate = run_dir(workdir, resume).join("conversation.json");
+        if !candidate.is_file() {
+            return Err(format!(
+                "cannot resume: no conversation at {} (pass a previous run's \
+stamp, or a path to its conversation.json)",
+                candidate.display()
+            ));
+        }
+        candidate
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "cannot resume: {} is not a conversation this version wrote ({e})",
+            path.display()
+        )
+    })
+}
+
+fn save_conversation(dir: &Path, conversation: &[Value]) -> Option<String> {
+    let path = dir.join("conversation.json");
+    let text = serde_json::to_string_pretty(conversation).ok()?;
+    std::fs::write(&path, text).ok()?;
+    Some(path.display().to_string())
+}
+
 pub fn run(settings: &Settings, workdir: &Path, stamp: &str) -> Result<Outcome, String> {
+    let dir = run_dir(workdir, stamp);
+    tools::set_workdir(workdir.to_path_buf());
+    let schemas = tools::schemas();
+    let instructions = prompt::instructions(workdir, &settings.skills);
+    let model = settings.model.or(Some(agent::DEFAULT_MODEL));
+
+    let mut conversation = match settings.resume {
+        Some(resume) => load_conversation(workdir, resume)?,
+        None => Vec::new(),
+    };
+
+    let timeout = settings
+        .timeout
+        .map(parse_duration)
+        .transpose()?;
+
     let mut attempts: Vec<Attempt> = Vec::new();
-    let mut events: Vec<serde_json::Value> = Vec::new();
-    let mut session_url: Option<String> = None;
-    let mut resume: Option<String> = settings.resume.map(str::to_string);
-    let mut prompt = settings.prompt.to_string();
-    let mut total_credits = 0.0;
+    let mut events: Vec<Value> = Vec::new();
+    let mut message = settings.prompt.to_string();
+    let mut total_cost = 0.0;
+    let mut total_input = 0u64;
+    let mut total_output = 0u64;
+    let mut saved_conversation: Option<String> = None;
 
     for index in 1..=settings.attempts.max(1) {
-        let dir = perplexity::scratch_dir(workdir, &format!("{stamp}-{index}"));
-        let answer_path = dir.join("answer.txt");
-        let events_path = dir.join("events.ndjson");
-
-        let req = ExecRequest {
-            prompt: &prompt,
-            resume: resume.as_deref(),
-            model: settings.model,
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let turn = Turn {
+            model,
             effort: settings.effort,
-            timeout: settings.timeout,
-            cwd: workdir,
-            events_path: &events_path,
-            answer_path: &answer_path,
-            interactive: settings.interactive,
-            // The skill teaches the task loop; it belongs to the session's
-            // first message. A resumed session already carries it.
-            skill: if index == 1 {
-                settings.skill.as_deref()
-            } else {
-                None
-            },
+            instructions: &instructions,
+            conversation: conversation.clone(),
+            message: &message,
+            tools: &schemas,
+            max_steps: settings.max_steps,
+            deadline,
         };
-
-        let result: ExecResult = perplexity::exec(&req)?;
+        let result = agent::run_turn(&turn);
         events.extend(result.events.iter().cloned());
-        total_credits += result.credits.unwrap_or(0.0);
-        if session_url.is_none() {
-            session_url = result.session_url.clone();
-        }
-        resume = result.session_url.clone().or(resume);
+        conversation = result.conversation.clone();
+        saved_conversation = save_conversation(&dir, &conversation);
+        total_cost += result.cost;
+        total_input += result.input_tokens;
+        total_output += result.output_tokens;
 
-        let mut attempt = Attempt {
+        let attempt = Attempt {
             index,
-            stopped: format!("{:?}", result.stopped),
+            stopped: result.stopped.name(),
             ok: result.stopped.ok(),
             answer: result.answer.clone(),
-            session_url: result.session_url.clone(),
-            credits: result.credits,
+            steps: result.steps,
+            tool_calls: result.tool_calls,
+            input_tokens: result.input_tokens,
+            output_tokens: result.output_tokens,
+            cost: result.cost,
             seconds: result.duration.as_secs_f64(),
             verification: None,
-            event_count: result.events.len(),
-            command: result.command.clone(),
-            code: result.error_code.clone(),
         };
 
         if !result.stopped.ok() {
-            // A non-zero status means the turn did not complete. Retrying with
-            // more prose would be guessing; report the remedy instead.
             attempts.push(attempt);
-            return Ok(Outcome {
-                report: Report {
-                    prompt: settings.prompt.to_string(),
-                    test: settings.test.map(str::to_string),
-                    attempts_used: index,
-                    verified: false,
-                    success: false,
-                    session_url,
-                    total_credits,
-                    attempts,
-                    stopped: format!("{:?}", result.stopped),
-                    remedy: result.stopped.remedy().to_string(),
-                },
-                events,
-                workdir: dir,
-            });
+            let stopped = result.stopped.clone();
+            return Ok(finish(
+                settings, stamp, attempts, events, workdir, saved_conversation,
+                total_cost, total_input, total_output, stopped.name(), stopped.remedy().to_string(),
+            ));
         }
 
         let Some(command) = settings.test else {
-            // Nothing to check against: the CLI finished, but "finished" is not
-            // "correct". Say so rather than claiming a pass.
             attempts.push(attempt);
-            return Ok(Outcome {
-                report: Report {
-                    prompt: settings.prompt.to_string(),
-                    test: None,
-                    attempts_used: index,
-                    verified: false,
-                    success: true,
-                    session_url,
-                    total_credits,
-                    attempts,
-                    stopped: "Finished".into(),
-                    remedy: "no --test given, so nothing was verified".into(),
-                },
-                events,
-                workdir: dir,
-            });
+            return Ok(finish(
+                settings, stamp, attempts, events, workdir, saved_conversation,
+                total_cost, total_input, total_output,
+                "Finished".into(), "no --test given, so nothing was verified".into(),
+            ));
         };
 
         let check = verify(command, workdir, settings.max_verify_output);
         let passed = check.passed;
-        if !passed && index < settings.attempts {
-            prompt = feedback(&check);
-        }
-        attempt.verification = Some(check);
-
-        let all_green = passed;
+        let mut attempt = attempt;
+        attempt.verification = Some(check.clone());
         attempts.push(attempt);
 
-        if all_green {
-            return Ok(Outcome {
-                report: Report {
-                    prompt: settings.prompt.to_string(),
-                    test: Some(command.to_string()),
-                    attempts_used: index,
-                    verified: true,
-                    success: true,
-                    session_url,
-                    total_credits,
-                    attempts,
-                    stopped: "Finished".into(),
-                    remedy: "nothing to do".into(),
-                },
-                events,
-                workdir: dir,
-            });
+        if passed {
+            return Ok(finish(
+                settings, stamp, attempts, events, workdir, saved_conversation,
+                total_cost, total_input, total_output,
+                "Finished".into(), "nothing to do".into(),
+            ));
+        }
+        if index < settings.attempts {
+            message = feedback(&check);
         }
     }
 
-    Ok(Outcome {
+    Ok(finish(
+        settings, stamp, attempts, events, workdir, saved_conversation,
+        total_cost, total_input, total_output,
+        "Finished".into(),
+        "verification still failing after every attempt; read the outputs".into(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    settings: &Settings,
+    stamp: &str,
+    attempts: Vec<Attempt>,
+    events: Vec<Value>,
+    workdir: &Path,
+    conversation: Option<String>,
+    total_cost: f64,
+    total_input: u64,
+    total_output: u64,
+    stopped: String,
+    remedy: String,
+) -> Outcome {
+    let verified = attempts
+        .last()
+        .and_then(|a| a.verification.as_ref())
+        .map(|v| v.passed)
+        .unwrap_or(false);
+    let success = attempts.last().map(|a| a.ok).unwrap_or(false) && (verified || settings.test.is_none());
+    let _ = workdir;
+    Outcome {
         report: Report {
+            run: stamp.to_string(),
             prompt: settings.prompt.to_string(),
             test: settings.test.map(str::to_string),
-            attempts_used: settings.attempts.max(1),
-            verified: false,
-            success: false,
-            session_url,
-            total_credits,
+            attempts_used: attempts.len(),
+            verified,
+            success,
+            conversation,
+            total_cost,
+            total_input_tokens: total_input,
+            total_output_tokens: total_output,
             attempts,
-            stopped: "Finished".into(),
-            remedy: "verification still failing after every attempt; read the outputs".into(),
+            stopped,
+            remedy,
         },
         events,
-        workdir: workdir.to_path_buf(),
-    })
+        workdir: run_dir(workdir, stamp),
+    }
 }
 
 #[cfg(test)]
@@ -292,7 +378,7 @@ mod tests {
     #[test]
     fn tail_keeps_the_end_of_long_output() {
         let long = "a".repeat(500) + "THE ERROR";
-        let cut = tail(&long, 50);
+        let cut = tail_chars(&long, 50);
         assert!(cut.contains("THE ERROR"));
         assert!(cut.contains("truncated"));
         assert!(cut.chars().count() < 100);
@@ -300,10 +386,19 @@ mod tests {
 
     #[test]
     fn tail_leaves_short_output_alone() {
-        // Only trailing blank space is dropped; leading indentation is part of
-        // the log and stays.
-        assert_eq!(tail("  build ok  \n\n", 200), "  build ok");
-        assert_eq!(tail("ok", 200), "ok");
+        assert_eq!(tail_chars("  build ok  \n\n", 200), "  build ok");
+        assert_eq!(tail_chars("ok", 200), "ok");
+    }
+
+    #[test]
+    fn durations_parse_in_every_documented_shape() {
+        assert_eq!(parse_duration("90s"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_duration("20m"), Ok(Duration::from_secs(1200)));
+        assert_eq!(parse_duration("1h30m"), Ok(Duration::from_secs(5400)));
+        assert_eq!(parse_duration("45"), Ok(Duration::from_secs(45)));
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("1x").is_err());
+        assert!(parse_duration("m").is_err());
     }
 
     #[test]
