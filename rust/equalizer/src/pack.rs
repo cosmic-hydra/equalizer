@@ -8,7 +8,9 @@
 //! The pack is embedded in the binary from `pack/` at the repository root, so
 //! `equalizer init` works offline and always writes what this version was
 //! tested with. The Equalizer repository itself is initialized from the same
-//! files: the dogfood check is `diff -r pack .agents`, which must be empty.
+//! files: the dogfood check is `diff -r pack/skills .agents/skills`, which
+//! must be empty; the `AGENTS.md` section is merged between markers in the
+//! repository root's `AGENTS.md`, not copied under `.agents/`.
 
 use std::fs;
 use std::path::{Path, PathBuf};

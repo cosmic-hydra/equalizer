@@ -49,7 +49,9 @@ headless `exec`, `/goal`, `/ship` — not only to runs launched by Equalizer.
 
 The pack is embedded in the binary from `pack/` at the repository root; the
 Equalizer repository itself is initialized from the same files, so
-`diff -r pack .agents` is the dogfood check and must be empty.
+`diff -r pack/skills .agents/skills` is the dogfood check and must be empty.
+The `AGENTS.md` section is merged between the markers in this file, not copied
+under `.agents/`.
 
 ### The driver
 
