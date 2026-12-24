@@ -12,6 +12,7 @@
 
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -232,7 +233,7 @@ fn runs_a_task_executes_tool_calls_and_verifies() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["bash", "read_file", "write_file", "edit_file"]);
+    assert_eq!(names, vec!["bash", "grep", "glob", "read_file", "write_file", "edit_file"]);
 
     let report = read_report(&report_path(&sb));
     assert_eq!(report["verified"], true);
@@ -322,6 +323,8 @@ fn the_attempt_budget_is_reported_when_exhausted() {
 
 #[test]
 fn api_refusals_are_named_with_remedies() {
+    // Retries are disabled here so each refusal is observed on its own;
+    // the retry behaviour has its own test below.
     for (status, stopped, remedy) in [
         (401u16, "SignedOut", "PERPLEXITY_API_KEY"),
         (402, "OutOfCredits", "account/api"),
@@ -329,7 +332,7 @@ fn api_refusals_are_named_with_remedies() {
         (500, "Unavailable", "unreachable"),
     ] {
         let sb = Sandbox::new("refusal", vec![refusal(status, "stub refusal")]);
-        let out = sb.run(&["run", "-p", "x", "--out", "report.json"]);
+        let out = sb.run(&["run", "-p", "x", "--out", "report.json", "--retries", "0"]);
         assert_eq!(
             out.status.code(),
             Some(3),
@@ -341,6 +344,51 @@ fn api_refusals_are_named_with_remedies() {
         assert!(report["remedy"].as_str().unwrap().contains(remedy));
         assert_eq!(sb.requests().len(), 1, "a refusal is never retried");
     }
+}
+
+#[test]
+fn again_later_failures_are_retried_with_backoff() {
+    // The first attempt is refused with 500, the retry succeeds.
+    let sb = Sandbox::new(
+        "retry",
+        vec![refusal(500, "stub hiccup"), msg("recovered", 1)],
+    );
+    let out = sb.run(&[
+        "run",
+        "-p",
+        "x",
+        "--out",
+        "report.json",
+        "--events",
+        "events.ndjson",
+    ]);
+    assert!(out.status.success(), "the retry must recover: {}", String::from_utf8_lossy(&out.stderr));
+    let report = read_report(&report_path(&sb));
+    assert_eq!(report["stopped"], "Finished");
+    assert_eq!(sb.requests().len(), 2, "one refusal, one retry, one answer");
+    let events = fs::read_to_string(sb.work.join("events.ndjson")).unwrap();
+    let retried: Vec<Value> = events
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] == "retry")
+        .collect();
+    assert_eq!(retried.len(), 1, "one retry event: {events}");
+    assert_eq!(retried[0]["reason"], "Unavailable");
+    assert_eq!(retried[0]["after_seconds"], 1, "exponential backoff starts at 1s");
+}
+
+#[test]
+fn the_retry_budget_is_spent_not_exceeded() {
+    // Always 500, default retries (2): three requests, then a named stop.
+    let sb = Sandbox::new(
+        "retry-budget",
+        vec![refusal(500, "down"), refusal(500, "down"), refusal(500, "down")],
+    );
+    let out = sb.run(&["run", "-p", "x", "--out", "report.json"]);
+    assert_eq!(out.status.code(), Some(3));
+    let report = read_report(&report_path(&sb));
+    assert_eq!(report["stopped"], "Unavailable");
+    assert_eq!(sb.requests().len(), 3, "1 + 2 retries");
 }
 
 #[test]
@@ -614,4 +662,175 @@ fn usage_and_version_do_not_touch_the_api() {
     assert!(version.status.success());
     assert!(String::from_utf8_lossy(&version.stdout).starts_with("equalizer "));
     assert!(sb.requests().is_empty(), "no run may leave");
+}
+
+#[test]
+fn a_model_chain_is_sent_as_models() {
+    let sb = Sandbox::new("chain", vec![msg("ok", 1)]);
+    let out = sb.run(&[
+        "run",
+        "-p",
+        "x",
+        "--model",
+        "openai/gpt-6.2-sol",
+        "--model",
+        "anthropic/claude-sonnet-5-6",
+    ]);
+    assert!(out.status.success());
+    let body = sb.requests()[0].clone();
+    assert!(body.get("model").is_none(), "a chain is not a model: {body}");
+    assert_eq!(
+        body["models"],
+        serde_json::json!(["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-6"]),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_single_model_is_sent_as_model() {
+    let sb = Sandbox::new("single", vec![msg("ok", 1)]);
+    let out = sb.run(&["run", "-p", "x", "--model", "google/gemini-3.8-flash"]);
+    assert!(out.status.success());
+    let body = sb.requests()[0].clone();
+    assert_eq!(body["model"], "google/gemini-3.8-flash");
+    assert!(body.get("models").is_none());
+    // The stable cache key rides along.
+    assert!(body["prompt_cache_key"].is_string(), "{body}");
+}
+
+#[test]
+fn the_cost_budget_stops_a_runaway() {
+    // Step 1 is a tool call that reports a large cost; the budget is a
+    // fraction of it, so the loop must stop before step 2.
+    let expensive = call("bash", json!({"command": "true"}), "call_1", 1);
+    let mut expensive = expensive;
+    expensive["usage"]["cost"]["total_cost"] = json!(5.0);
+    let sb = Sandbox::new(
+        "cost",
+        vec![expensive, call("bash", json!({"command": "true"}), "call_2", 2), msg("never", 3)],
+    );
+    let out = sb.run(&["run", "-p", "x", "--out", "report.json", "--max-cost", "0.01"]);
+    assert_eq!(out.status.code(), Some(3));
+    let report = read_report(&report_path(&sb));
+    assert_eq!(report["stopped"], "CostBudget");
+    assert!(report["remedy"].as_str().unwrap().contains("--max-cost"));
+    assert_eq!(sb.requests().len(), 1, "no request may leave once the budget is hit");
+}
+
+#[test]
+fn the_shell_state_persists_across_tool_calls() {
+    let sb = Sandbox::new(
+        "shell-state",
+        vec![
+            call("bash", json!({"command": "mkdir -p pkg && cd pkg && export NOTE=live"}), "call_1", 1),
+            call("bash", json!({"command": "pwd; echo $NOTE"}), "call_2", 2),
+            msg("done", 3),
+        ],
+    );
+    let out = sb.run(&["run", "-p", "x", "--out", "report.json"]);
+    assert!(out.status.success());
+    // The second call's result must carry the first call's state.
+    let input = sb.input_of(2);
+    let second = input
+        .iter()
+        .find(|i| i["type"] == "function_call_output" && i["call_id"] == "call_2")
+        .expect("the second call's output is replayed");
+    let output = serde_json::from_str::<Value>(second["output"].as_str().unwrap()).unwrap();
+    let text = output["output"].as_str().unwrap();
+    assert!(text.contains("pkg"), "cwd persisted: {text}");
+    assert!(text.contains("live"), "env persisted: {text}");
+    assert!(output["cwd"].as_str().unwrap().contains("pkg"), "{output}");
+}
+
+#[test]
+fn a_denylisted_command_is_declined_unless_yolo() {
+    let sb = Sandbox::new(
+        "denied",
+        vec![
+            call("bash", json!({"command": "sudo ls /"}), "call_1", 1),
+            msg("adapted", 2),
+        ],
+    );
+    let out = sb.run(&["run", "-p", "x", "--out", "report.json"]);
+    assert!(out.status.success());
+    let input = sb.input_of(1);
+    let first = input
+        .iter()
+        .find(|i| i["type"] == "function_call_output" && i["call_id"] == "call_1")
+        .expect("the declined result is replayed");
+    let output = first["output"].as_str().unwrap();
+    assert!(output.contains("declined"), "the model must see the refusal: {output}");
+    assert!(output.contains("--yolo"), "the override is named: {output}");
+}
+
+#[test]
+fn the_report_carries_the_diff_when_it_is_a_git_repo() {
+    let sb = Sandbox::new(
+        "diff",
+        vec![
+            call("bash", json!({"command": "echo hi > tracked.txt"}), "call_1", 1),
+            msg("done", 2),
+        ],
+    );
+    // Make the copy a git repo with one committed file.
+    sb.run(&["bash", "-c", "true"]); // no-op, keeps the harness shape
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(&sb.work)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap()
+    };
+    let _ = git(&["init", "-q"]);
+    let _ = git(&["add", "."]);
+    let _ = git(&["commit", "-q", "-m", "base"]);
+    let out = sb.run(&["run", "-p", "x", "--test", "true", "--out", "report.json"]);
+    assert!(out.status.success());
+    let report = read_report(&report_path(&sb));
+    let diff = report["attempts"][0]["diff"].as_str().unwrap_or_default();
+    assert!(diff.contains("tracked.txt"), "the diff names what changed: {diff}");
+}
+
+#[test]
+fn chat_talks_and_answers_and_saves_the_conversation() {
+    let sb = Sandbox::new("chat", vec![msg("hello back", 1), msg("second answer", 2)]);
+    let mut out = Command::new(env!("CARGO_BIN_EXE_equalizer"))
+        .args(["chat"])
+        .current_dir(&sb.work)
+        .env("EQUALIZER_API_URL", &sb.url)
+        .env("EQUALIZER_API_KEY", "pplx-stub-key")
+        .env_remove("PERPLEXITY_API_KEY")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = out.stdin.take().unwrap();
+    let _ = stdin.write_all(b"say hello\nsay it again\n/exit\n");
+    drop(stdin);
+    let result = out.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&result.stdout);
+    assert!(text.contains("hello back"), "{text}");
+    assert!(text.contains("second answer"), "{text}");
+    assert!(text.contains("resume with"), "{text}");
+    // Both turns reached the API, and the conversation was saved per chat.
+    assert_eq!(sb.requests().len(), 2);
+    let chats = sb.work.join(".equalizer").join("chats");
+    let stamps: Vec<_> = fs::read_dir(&chats)
+        .expect("chats directory exists")
+        .flatten()
+        .collect();
+    assert!(!stamps.is_empty(), "a chat stamp directory must exist");
+    for stamp_dir in stamps {
+        let path = stamp_dir.path().join("conversation.json");
+        let text = fs::read_to_string(&path).unwrap();
+        let conversation: Vec<Value> = serde_json::from_str(&text).unwrap();
+        assert!(
+            conversation.len() >= 4,
+            "the saved conversation has both turns: {conversation:?}"
+        );
+    }
 }

@@ -63,6 +63,7 @@ impl Recorder {
                     "cost": a.cost,
                     "verified": a.verification.as_ref().map(|v| v.passed),
                     "answer_chars": a.answer.chars().count(),
+                    "diff": a.diff,
                 })
             })
             .collect();

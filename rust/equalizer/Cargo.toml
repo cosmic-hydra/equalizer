@@ -1,6 +1,6 @@
 [package]
 name = "equalizer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Equalizer — Parasource's SWE harness, built on the Perplexity Agent API"

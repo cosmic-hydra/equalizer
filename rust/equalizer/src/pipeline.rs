@@ -6,7 +6,7 @@
 //! the same conversation with the failure text — first error first — until
 //! the command is green or the attempt budget runs out.
 
-use crate::agent::{self, Turn};
+use crate::agent::{self, Stopped, Turn};
 use crate::prompt;
 use crate::tools;
 use serde::Serialize;
@@ -29,12 +29,22 @@ pub struct Settings<'a> {
     pub test: Option<&'a str>,
     /// Keep going after a red verification, up to this many runs in total.
     pub attempts: usize,
-    pub model: Option<&'a str>,
+    /// The engine as a fallback chain: one entry is `model`, more are
+    /// `models` tried in order by the API.
+    pub models: Vec<String>,
     pub effort: Option<&'a str>,
     /// Bound on tool-calling rounds per attempt.
     pub max_steps: usize,
     /// Wall clock per attempt, e.g. "20m".
     pub timeout: Option<&'a str>,
+    /// Dollar bound for the whole run, checked before every request.
+    pub max_cost: Option<f64>,
+    /// Replay budget: above this, old tool outputs are compacted.
+    pub compact_chars: usize,
+    /// Retries for 429/5xx, with backoff.
+    pub retries: usize,
+    /// Let the denylisted shell commands through.
+    pub yolo: bool,
     /// Continue a previous run: its stamp, or a path to a conversation.json.
     pub resume: Option<&'a str>,
     pub skills: Vec<String>,
@@ -54,6 +64,9 @@ pub struct Attempt {
     pub cost: f64,
     pub seconds: f64,
     pub verification: Option<Verification>,
+    /// `git diff --stat` after the attempt, when the copy is a git repo:
+    /// what the run changed, reviewable without re-reading the transcript.
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -194,7 +207,7 @@ pub fn run_dir(root: &Path, stamp: &str) -> std::path::PathBuf {
 }
 
 /// Load a conversation to resume: a path, or a previous run's stamp.
-fn load_conversation(workdir: &Path, resume: &str) -> Result<Vec<Value>, String> {
+pub fn load_conversation(workdir: &Path, resume: &str) -> Result<Vec<Value>, String> {
     let direct = Path::new(resume);
     let path = if direct.is_file() {
         direct.to_path_buf()
@@ -226,12 +239,46 @@ fn save_conversation(dir: &Path, conversation: &[Value]) -> Option<String> {
     Some(path.display().to_string())
 }
 
+/// What a git checkout changed: the stat line plus the untracked files, so a
+/// run's effect is reviewable without re-reading the transcript. `None` for
+/// copies that are not git repos.
+pub fn git_diff(workdir: &Path) -> Option<String> {
+    if !workdir.join(".git").exists() {
+        return None;
+    }
+    let stat = std::process::Command::new("git")
+        .args(["diff", "--stat"])
+        .current_dir(workdir)
+        .output()
+        .ok()?;
+    let untracked = std::process::Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(workdir)
+        .output()
+        .ok()?;
+    let mut text = String::new();
+    text.push_str(&String::from_utf8_lossy(&stat.stdout).trim_end());
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&untracked.stdout).trim_end());
+    let text = text.trim();
+    if text.is_empty() {
+        Some("(no changes)".to_string())
+    } else {
+        Some(text.to_string())
+    }
+}
+
 pub fn run(settings: &Settings, workdir: &Path, stamp: &str) -> Result<Outcome, String> {
     let dir = run_dir(workdir, stamp);
     tools::set_workdir(workdir.to_path_buf());
+    tools::allow_dangerous(settings.yolo);
     let schemas = tools::schemas();
     let instructions = prompt::instructions(workdir, &settings.skills);
-    let model = settings.model.or(Some(agent::DEFAULT_MODEL));
+    let models: Vec<String> = if settings.models.is_empty() {
+        vec![agent::DEFAULT_MODEL.to_string()]
+    } else {
+        settings.models.clone()
+    };
 
     let mut conversation = match settings.resume {
         Some(resume) => load_conversation(workdir, resume)?,
@@ -253,8 +300,11 @@ pub fn run(settings: &Settings, workdir: &Path, stamp: &str) -> Result<Outcome, 
 
     for index in 1..=settings.attempts.max(1) {
         let deadline = timeout.map(|d| Instant::now() + d);
+        // The cost bound covers the whole run, so an attempt gets whatever
+        // is left of it.
+        let remaining_cost = settings.max_cost.map(|max| (max - total_cost).max(0.0));
         let turn = Turn {
-            model,
+            models: &models,
             effort: settings.effort,
             instructions: &instructions,
             conversation: conversation.clone(),
@@ -262,6 +312,10 @@ pub fn run(settings: &Settings, workdir: &Path, stamp: &str) -> Result<Outcome, 
             tools: &schemas,
             max_steps: settings.max_steps,
             deadline,
+            max_cost: remaining_cost,
+            compact_chars: settings.compact_chars,
+            retries: settings.retries,
+            cache_key: stamp,
         };
         let result = agent::run_turn(&turn);
         events.extend(result.events.iter().cloned());
@@ -271,6 +325,7 @@ pub fn run(settings: &Settings, workdir: &Path, stamp: &str) -> Result<Outcome, 
         total_input += result.input_tokens;
         total_output += result.output_tokens;
 
+        let diff = git_diff(workdir);
         let attempt = Attempt {
             index,
             stopped: result.stopped.name(),
@@ -283,6 +338,7 @@ pub fn run(settings: &Settings, workdir: &Path, stamp: &str) -> Result<Outcome, 
             cost: result.cost,
             seconds: result.duration.as_secs_f64(),
             verification: None,
+            diff,
         };
 
         if !result.stopped.ok() {
@@ -317,6 +373,17 @@ pub fn run(settings: &Settings, workdir: &Path, stamp: &str) -> Result<Outcome, 
             ));
         }
         if index < settings.attempts {
+            // The run's cost bound rules the whole run: an attempt that
+            // spent it ends the run, not just the attempt.
+            if let Some(max) = settings.max_cost {
+                if total_cost >= max {
+                    return Ok(finish(
+                        settings, stamp, attempts, events, workdir, saved_conversation,
+                        total_cost, total_input, total_output,
+                        "CostBudget".into(), Stopped::CostBudget.remedy().to_string(),
+                    ));
+                }
+            }
             message = feedback(&check);
         }
     }
